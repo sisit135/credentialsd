@@ -95,6 +95,11 @@ same file.
 
 ## Coding Style
 
+Implement long-running processes and latency-sensitive user-facing flows in
+Rust. Use asynchronous I/O for device and network operations, keep waits off
+the UI event loop, and propagate cancellation through pending operations.
+
+
 In general, try to replicate the coding style that is already present. Specifically:
 
 ### Naming

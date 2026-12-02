@@ -1,0 +1,483 @@
+diff --git a/uhid/credentialsd_uhid.py b/uhid/credentialsd_uhid.py
+--- a/uhid/credentialsd_uhid.py
++++ b/uhid/credentialsd_uhid.py
+@@ -188,12 +188,14 @@
+                 if not candidates:
+                     self.error(cid, CHANNEL_BUSY)
+                     return
+-                del self.channels[min(candidates, key=self.channels.get)]
++                self.forget_channel(min(candidates, key=self.channels.get))
+             assigned = secrets.randbelow(0xFFFFFFFE) + 1
+             while assigned in self.channels:
+                 assigned = secrets.randbelow(0xFFFFFFFE) + 1
+         else:
+             assigned = cid
++            if not self.active:
++                self.reset_backend_channel(cid)
+             self.partial.pop(cid, None)
+             if self.active and self.active.cid == cid:
+                 self.active.cancel.set()
+@@ -207,7 +209,11 @@
+             self.results.put((operation, KEEPALIVE, bytes([int(status)])))
+ 
+         try:
+-            result = self.backend.call(operation.data, operation.cancel, keepalive)
++            channel_call = getattr(self.backend, "call_channel", None)
++            if channel_call:
++                result = channel_call(operation.cid, operation.data, operation.cancel, keepalive)
++            else:
++                result = self.backend.call(operation.data, operation.cancel, keepalive)
+             if not result or len(result) > MAX_MESSAGE:
+                 raise ValueError("invalid backend response length")
+             failed = False
+@@ -219,6 +225,16 @@
+             result = bytes([CTAP_CANCELLED])
+         self.results.put((operation, CBOR, (result, failed)))
+ 
++    def reset_backend_channel(self, cid):
++        reset = getattr(self.backend, "reset_channel", None)
++        if reset:
++            reset(cid)
++
++    def forget_channel(self, cid):
++        del self.channels[cid]
++        if not self.active:
++            self.reset_backend_channel(cid)
++
+     def expire(self, now):
+         for cid, partial in list(self.partial.items()):
+             if now - partial.updated >= 3.0:
+@@ -227,7 +243,7 @@
+         busy_cid = self.active.cid if self.active else None
+         for cid, last in list(self.channels.items()):
+             if cid != busy_cid and cid not in self.partial and now - last >= 300:
+-                del self.channels[cid]
++                self.forget_channel(cid)
+ 
+     def poll(self):
+         now = self.clock()
+@@ -242,6 +258,7 @@
+                 # Recheck at delivery and retire stateful hybrid sessions too.
+                 if operation.cancel.is_set():
+                     data = bytes([CTAP_CANCELLED])
++                    self.reset_backend_channel(operation.cid)
+                     failed |= self.pin_channel
+                 self.active = None
+                 self.channels[operation.cid] = now
+diff --git a/uhid/credentialsd_uhid_hybrid.py b/uhid/credentialsd_uhid_hybrid.py
+--- a/uhid/credentialsd_uhid_hybrid.py
++++ b/uhid/credentialsd_uhid_hybrid.py
+@@ -211,24 +211,28 @@
+     qr.print_ascii(out=sys.stderr, invert=True)
+ 
+ 
++def open_phone(hint):
++    parent, child = socket.socketpair()
++    try:
++        process = subprocess.Popen(
++            ["/usr/bin/credentialsd", "--uhid-hybrid", str(child.fileno()), hint],
++            pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
++            stdout=subprocess.DEVNULL,
++        )
++    except BaseException:
++        parent.close()
++        raise
++    finally:
++        child.close()
++    return HybridBackend(parent, process)
++
++
+ def run_session(fd, hint, display_qr, status, stopped):
+     from credentialsd_uhid import HidEngine, Uhid
+ 
+     backend = device = None
+     try:
+-        parent, child = socket.socketpair()
+-        try:
+-            process = subprocess.Popen(
+-                ["/usr/bin/credentialsd", "--uhid-hybrid", str(child.fileno()), hint],
+-                pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
+-                stdout=subprocess.DEVNULL,
+-            )
+-        except BaseException:
+-            parent.close()
+-            raise
+-        finally:
+-            child.close()
+-        backend = HybridBackend(parent, process)
++        backend = open_phone(hint)
+         LOG.info("Hybrid backend started. Waiting for phone pairing.")
+         backend.connect(display_qr, stopped)
+         if stopped.is_set():
+@@ -270,11 +274,13 @@
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--hint", choices=("get", "create"), default="get")
+     parser.add_argument("--verbose", action="store_true", help="log session milestones to stderr")
+-    parser.add_argument("--gui", action="store_true", help="show a Qt pairing dialog")
++    modes = parser.add_mutually_exclusive_group()
++    modes.add_argument("--browser", action="store_true", help="wait for requests from HID clients")
++    modes.add_argument("--gui", action="store_true", help="show a Qt pairing dialog")
+     parser.add_argument("--ble-local", action="store_true",
+                         help="enable original CTAP 2.3 BLE transport, with tunnel fallback")
+     args = parser.parse_args()
+-    if not args.gui and not sys.stderr.isatty():
++    if not (args.gui or args.browser) and not sys.stderr.isatty():
+         parser.error("run in a terminal or use --gui")
+     display = {name: os.environ[name] for name in
+                ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY") if name in os.environ}
+@@ -299,7 +305,7 @@
+         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+         if args.ble_local:
+             os.environ["CREDSD_ENABLE_HYBRID_BLE_TRANSPORT"] = "true"
+-        if args.gui:
++        if args.gui or args.browser:
+             os.environ.update(display)
+             if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                 raise SystemExit("The Qt dialog needs a desktop display. Preserve DISPLAY or WAYLAND_DISPLAY when using sudo.")
+@@ -307,6 +313,9 @@
+                 from credentialsd_uhid_qt import run_dialog
+             except ImportError:
+                 raise SystemExit("Install the Qt bridge module and PySide6 for --gui.") from None
++            if args.browser:
++                from credentialsd_uhid_browser import serve
++                return serve(fd, open_phone, stopped)
+             return run_dialog(lambda *values: run_session(fd, *values), args.hint, stopped)
+         import qrcode  # noqa: F401
+         run_session(fd, args.hint, show_qr, lambda message: print(message, file=sys.stderr),
+diff --git a/uhid/credentialsd_uhid_browser.py b/uhid/credentialsd_uhid_browser.py
+new file mode 100644
+--- /dev/null
++++ b/uhid/credentialsd_uhid_browser.py
+@@ -0,0 +1,180 @@
++# SPDX-License-Identifier: LGPL-3.0-only
++"""Present a persistent FIDO HID device and pair on interactive requests."""
++import logging
++import os
++import queue
++import time
++
++from fido2 import cbor
++from credentialsd_uhid import HidEngine, Uhid
++
++LOG = logging.getLogger("credentialsd-hybrid")
++# This profile accepts only phones with resident keys and configured built-in UV.
++INFO = bytes([0]) + cbor.encode({
++    1: ["FIDO_2_0"], 3: bytes(16), 4: {"rk": True, "up": True, "uv": True},
++    5: 1024, 9: ["usb"],
++})
++
++
++class BrowserBackend:
++    def __init__(self, open_phone, notify):
++        self.open_phone = open_phone
++        self.notify = notify
++        self.phone = self.owner = None
++        self.remaining = 0
++        self.expires = 0
++
++    def close(self):
++        if self.phone:
++            self.phone.close()
++        self.phone = self.owner = None
++        self.remaining = 0
++
++    def reset_channel(self, cid):
++        if self.owner == cid:
++            self.close()
++
++    def call_channel(self, cid, data, cancel, keepalive):
++        if data == b"\x04":
++            return INFO
++        code = data[0]
++        if code not in (1, 2, 8):
++            return b"\x01"
++        if len(data) > 1024:
++            return b"\x39"
++        if code in (1, 2):
++            try:
++                req = cbor.decode(data[1:])
++                options = req.get(7 if code == 1 else 5, {})
++                if not isinstance(options, dict):
++                    return b"\x12"
++            except (ValueError, TypeError, IndexError, AttributeError):
++                return b"\x12"
++            if code == 2 and options.get("up") is False:
++                return b"\x2c"
++        try:
++            if self.phone and time.monotonic() >= self.expires:
++                self.close()
++            if code == 8:
++                if data != b"\x08" or self.owner != cid or not self.remaining:
++                    return b"\x30"
++            else:
++                if self.phone and self.owner != cid:
++                    return b"\x06"
++                self.close()
++                if cancel.is_set():
++                    return b"\x2d"
++                hint = "create" if code == 1 else "get"
++                keepalive(1)
++                self.phone = self.open_phone(hint)
++                self.phone.connect(lambda uri: self.notify("qr", (hint, uri), cancel), cancel)
++                info = cbor.decode(self.phone.info[1:])
++                if not all(info.get(4, {}).get(k) is True for k in ("rk", "uv")):
++                    self.close()
++                    return b"\x2b"
++                if len(data) > info.get(5, 1024):
++                    self.close()
++                    return b"\x39"
++                self.notify("connected", None, cancel)
++            response = self.phone.call(data, cancel, keepalive)
++            LOG.info("Forwarded CTAP 0x%02x, returned status 0x%02x", code, response[0])
++            if code == 2 and response[0] == 0:
++                self.remaining = cbor.decode(response[1:]).get(5, 1) - 1
++            elif code == 8:
++                self.remaining -= 1
++            if response[0] == 0 and self.remaining > 0 and not cancel.is_set():
++                self.owner = cid
++                self.expires = time.monotonic() + 30
++            else:
++                self.close()
++            return response
++        except (OSError, RuntimeError, ValueError, EOFError, AttributeError, TypeError, IndexError):
++            self.close()
++            LOG.info("Phone transaction ended before completion")
++            return b"\x2d" if cancel.is_set() else b"\x7f"
++        finally:
++            self.notify("done", None, cancel)
++
++
++def serve(fd, open_phone, stopped):
++    from PySide6.QtCore import QTimer
++    from PySide6.QtGui import QPixmap
++    from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QVBoxLayout
++    from credentialsd_uhid_qt import qr_image
++
++    app = QApplication([])
++    app.setQuitOnLastWindowClosed(False)
++    dialog = QDialog()
++    dialog.setWindowTitle("Phone security key")
++    layout = QVBoxLayout(dialog)
++    status, image = QLabel(), QLabel()
++    button = QPushButton("Cancel")
++    for widget in (status, image, button):
++        layout.addWidget(widget)
++    button.clicked.connect(dialog.reject)
++    events = queue.SimpleQueue()
++    backend = BrowserBackend(open_phone, lambda *event: events.put(event))
++    device = Uhid(fd=os.dup(fd), name="credentialsd Hybrid FIDO Bridge",
++                  serial="credentialsd-hybrid", product=0xC0D2)
++    engine = HidEngine(backend, device.send)
++    current = None
++
++    def dismiss():
++        if current is not None:
++            current.set()
++        image.clear()
++
++    dialog.rejected.connect(dismiss)
++
++    def poll():
++        nonlocal current
++        try:
++            if stopped.is_set():
++                if engine.active:
++                    engine.active.cancel.set()
++                else:
++                    app.quit()
++                    return
++            else:
++                report = device.receive(timeout=0)
++                if report is not None:
++                    engine.receive(report)
++            engine.poll()
++            if engine.failed:
++                app.exit(1)
++                return
++            if not engine.active and backend.phone and time.monotonic() >= backend.expires:
++                backend.close()
++            while not events.empty():
++                kind, value, token = events.get_nowait()
++                if kind == "done" and current is token:
++                    dialog.hide()
++                    image.clear()
++                    current = None
++                elif kind == "qr" and not token.is_set():
++                    current = token
++                    hint, uri = value
++                    status.setText("Scan to create a passkey" if hint == "create" else "Scan to sign in")
++                    image.setPixmap(QPixmap.fromImage(qr_image(uri, dialog.devicePixelRatioF())))
++                    dialog.show()
++                    dialog.raise_()
++                elif kind == "connected" and current is token:
++                    image.clear()
++                    status.setText("Complete the request on your phone.")
++        except (OSError, RuntimeError, ValueError):
++            LOG.error("Browser listener failed")
++            app.exit(1)
++
++    timer = QTimer()
++    timer.timeout.connect(poll)
++    timer.start(10)
++    LOG.info("Virtual USB security key ready for browser discovery")
++    try:
++        return app.exec()
++    finally:
++        timer.stop()
++        device.close()
++        if engine.active:
++            engine.active.cancel.set()
++        else:
++            backend.close()
+diff --git a/uhid/credentialsd-hybrid-browser.service b/uhid/credentialsd-hybrid-browser.service
+new file mode 100644
+--- /dev/null
++++ b/uhid/credentialsd-hybrid-browser.service
+@@ -0,0 +1,12 @@
++[Unit]
++Description=Browser-initiated phone security key
++PartOf=graphical-session.target
++After=graphical-session-pre.target
++
++[Service]
++ExecStart=/usr/bin/sudo -n /usr/bin/credentialsd-uhid-hybrid --browser --verbose
++Restart=on-failure
++RestartSec=5
++
++[Install]
++WantedBy=graphical-session.target
+diff --git a/uhid/meson.build b/uhid/meson.build
+--- a/uhid/meson.build
++++ b/uhid/meson.build
+@@ -12,6 +12,8 @@
+     install_dir: bindir, install_mode: 'rwxr-xr-x')
+   install_data('credentialsd_uhid.py', install_dir: prefix / 'lib/credentialsd/uhid')
+   install_data('credentialsd_uhid_qt.py', install_dir: prefix / 'lib/credentialsd/uhid')
++  install_data('credentialsd_uhid_browser.py', install_dir: prefix / 'lib/credentialsd/uhid')
++  install_data('credentialsd-hybrid-browser.service', install_dir: prefix / 'lib/systemd/user')
+ endif
+ install_data('70-credentialsd-uhid.rules', install_dir: prefix / 'lib/udev/rules.d')
+ install_data('credentialsd-uhid.conf', install_dir: prefix / 'lib/modules-load.d')
+diff --git a/uhid/HYBRID.md b/uhid/HYBRID.md
+--- a/uhid/HYBRID.md
++++ b/uhid/HYBRID.md
+@@ -135,3 +135,51 @@
+ For diagnosis, record the package version, phone OS, browser packaging/version,
+ whether "Phone connected" appeared and whether `fido2-token -L` lists
+ `credentialsd Hybrid FIDO Bridge`. Do not capture the QR or credential payloads.
++
++## Browser-initiated desktop service
++
++The opt-in user service creates the virtual key at graphical login. Firefox can
++send INIT and getInfo immediately. Select the external security key in Firefox
++to start registration or authentication. The bridge derives the QR hint from
++the CTAP request and opens Qt. Close the dialog to cancel. After completion or
++phone loss the virtual key stays available for the next ceremony. A silent
++assertion probe returns INVALID_OPTION. An interactive request gets a fresh
++phone connection. Additional assertions from the same request stay on its CID
++for up to 30 seconds.
++
++The listener exposes a fixed CTAP 2.0 profile with resident keys, built-in UV,
++1024-byte requests and USB transport. It checks the phone supports both RK and
++configured UV before forwarding. PIN protocols and optional extensions are
++outside this profile. The phone performs the operation and returns its signed
++authenticator data. The explicit terminal and --gui modes still use the
++connected phone's capabilities directly.
++
++### One-time setup on Arch
++
++The user unit runs the isolated launcher via sudo to open UHID, then the
++launcher drops privileges before creating the GUI or contacting the phone.
++An administrator can authorize only this invocation using
++`sudo visudo -f /etc/sudoers.d/credentialsd-hybrid-browser`.
++Replace alice with the desktop login in this example:
++
++```sudoers
++Defaults!/usr/bin/credentialsd-uhid-hybrid env_keep += "DISPLAY WAYLAND_DISPLAY XAUTHORITY"
++alice ALL=(root) NOPASSWD: /usr/bin/credentialsd-uhid-hybrid --browser --verbose
++```
++
++From the desktop session, close any manual bridge first and run:
++
++```sh
++sudo modprobe uhid
++sudo systemctl start bluetooth.service
++sudo udevadm control --reload-rules
++systemctl --user daemon-reload
++systemctl --user enable --now credentialsd-hybrid-browser.service
++journalctl --user -u credentialsd-hybrid-browser.service -f
++```
++
++A desktop that manages graphical-session.target should export the display
++environment to the user service manager. For a custom session, import the
++active DISPLAY or WAYLAND_DISPLAY and XAUTHORITY with
++`systemctl --user import-environment` followed by the relevant variable names.
++Start the service from that session after the import.
+diff --git a/uhid/tests/test_browser.py b/uhid/tests/test_browser.py
+new file mode 100644
+--- /dev/null
++++ b/uhid/tests/test_browser.py
+@@ -0,0 +1,63 @@
++import threading
++import unittest
++from unittest.mock import Mock
++
++from fido2 import cbor
++from credentialsd_uhid_browser import BrowserBackend, INFO
++
++
++class BrowserLifecycle(unittest.TestCase):
++    def setUp(self):
++        self.open = Mock()
++        self.notify = Mock()
++        self.backend = BrowserBackend(self.open, self.notify)
++        self.phone = self.open.return_value
++        self.phone.info = INFO
++        self.phone.call.return_value = b"\0" + cbor.encode({})
++        self.cancel = threading.Event()
++
++    def call(self, code, body=None, cid=10):
++        data = bytes([code]) + (cbor.encode(body) if body is not None else b"")
++        return self.backend.call_channel(cid, data, self.cancel, Mock())
++
++    def test_discovery_then_two_ceremonies(self):
++        self.assertEqual(self.call(4), INFO)
++        self.assertEqual(self.call(2, {5: {"up": False}}), b"\x2c")
++        self.open.assert_not_called()
++        self.notify.assert_not_called()
++        for code, hint in ((1, "create"), (2, "get")):
++            self.assertEqual(self.call(code, {}), self.phone.call.return_value)
++            self.open.assert_called_with(hint)
++            self.assertIsNone(self.backend.phone)
++        self.assertEqual(self.phone.close.call_count, 2)
++
++    def test_cancel_during_pairing(self):
++        def cancel_pairing(show, stop):
++            show("FIDO:/001")
++            stop.set()
++            raise TimeoutError()
++        self.phone.connect.side_effect = cancel_pairing
++        self.assertEqual(self.call(2, {}), b"\x2d")
++        self.phone.call.assert_not_called()
++        self.phone.close.assert_called_once()
++        self.assertEqual(self.call(4), INFO)
++
++    def test_incompatible_phone(self):
++        self.phone.info = b"\0" + cbor.encode({4: {"uv": False}})
++        self.assertEqual(self.call(1, {}), b"\x2b")
++        self.phone.call.assert_not_called()
++        self.phone.close.assert_called_once()
++
++    def test_assertion_continuation(self):
++        self.phone.call.return_value = b"\0" + cbor.encode({5: 2})
++        self.call(2, {})
++        self.assertEqual(self.call(8, cid=11), b"\x30")
++        self.assertEqual(self.call(8), self.phone.call.return_value)
++        self.assertIsNone(self.backend.phone)
++        self.open.assert_called_once()
++
++    def test_resync_discards_continuation(self):
++        self.phone.call.return_value = b"\0" + cbor.encode({5: 2})
++        self.call(2, {})
++        self.backend.reset_channel(10)
++        self.assertEqual(self.call(8), b"\x30")

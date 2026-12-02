@@ -2,6 +2,7 @@ mod credential_service;
 mod dbus;
 mod gateway;
 mod model;
+mod uhid_hybrid;
 mod webauthn;
 
 use std::error::Error;
@@ -20,6 +21,18 @@ pub const DBUS_SERVICE_NAME: &str = "xyz.iinuwa.credentialsd.Credentials";
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--uhid-hybrid") {
+        // Never let RUST_LOG=trace expose CTAP/PIN data or the QR secret.
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::ERROR)
+            .with_writer(std::io::stderr)
+            .init();
+        if uhid_hybrid::run().await.is_err() {
+            eprintln!("Hybrid HID session ended with an error.");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Initialize logger
     tracing_subscriber::fmt::init();
 

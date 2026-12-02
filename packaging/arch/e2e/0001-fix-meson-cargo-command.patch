@@ -1,0 +1,98 @@
+From a26df69a3cf37654b64ef773b66e9b18e159eda4 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local.invalid>
+Date: Thu, 15 Oct 2026 12:06:40 +0900
+Subject: [PATCH] build: use an explicit Cargo build wrapper for Meson targets
+
+---
+ build-aux/cargo-build.sh        |  9 +++++++++
+ credentialsd-ui/src/meson.build | 13 +++++--------
+ credentialsd/src/meson.build    | 13 +++++--------
+ 3 files changed, 19 insertions(+), 16 deletions(-)
+ create mode 100644 build-aux/cargo-build.sh
+
+diff --git a/build-aux/cargo-build.sh b/build-aux/cargo-build.sh
+new file mode 100644
+index 0000000..1d3e2c5
+--- /dev/null
++++ b/build-aux/cargo-build.sh
+@@ -0,0 +1,9 @@
++#!/bin/sh
++# SPDX-License-Identifier: LGPL-3.0-only
++# Meson custom_target commands are argv arrays, not shell command lists.
++set -eu
++binary=$1
++output=$2
++shift 2
++"$@"
++cp -- "$binary" "$output"
+diff --git a/credentialsd-ui/src/meson.build b/credentialsd-ui/src/meson.build
+index f6a0a44..56f040d 100644
+--- a/credentialsd-ui/src/meson.build
++++ b/credentialsd-ui/src/meson.build
+@@ -50,18 +50,15 @@ custom_target(
+   install_dir: bindir,
+   depends: resources,
+   command: [
+-    'rm',
+-    '-f', '@OUTPUT@',
+-    '&&',
+     'env',
+     cargo_env,
++    'sh',
++    meson.project_source_root() / 'build-aux/cargo-build.sh',
++    cargo_target_dir / rust_profile / gui_executable_name,
++    '@OUTPUT@',
+     cargo,
+     'build',
+     cargo_options,
+-    '&&',
+-    'ln',
+-    cargo_target_dir / rust_profile / gui_executable_name,
+-    '@OUTPUT@',
+   ],
+ )
+ 
+@@ -77,4 +74,4 @@ test(
+     '--nocapture',
+   ],
+   protocol: 'exitcode',
+-)
+\ No newline at end of file
++)
+diff --git a/credentialsd/src/meson.build b/credentialsd/src/meson.build
+index 374d0ef..04fde75 100644
+--- a/credentialsd/src/meson.build
++++ b/credentialsd/src/meson.build
+@@ -19,18 +19,15 @@ custom_target(
+   install: true,
+   install_dir: bindir,
+   command: [
+-    'rm',
+-    '-f', '@OUTPUT@',
+-    '&&',
+     'env',
+     cargo_env,
++    'sh',
++    meson.project_source_root() / 'build-aux/cargo-build.sh',
++    cargo_target_dir / rust_profile / backend_executable_name,
++    '@OUTPUT@',
+     cargo,
+     'build',
+     cargo_options,
+-    '&&',
+-    'ln',
+-    cargo_target_dir / rust_profile / backend_executable_name,
+-    '@OUTPUT@',
+   ],
+ )
+ 
+@@ -46,4 +43,4 @@ test(
+     '--nocapture',
+   ],
+   protocol: 'exitcode',
+-)
+\ No newline at end of file
++)
+-- 
+2.51.1
+

@@ -1,0 +1,151 @@
+--- a/uhid/credentialsd-hybrid-browser.service
++++ b/uhid/credentialsd-hybrid-browser.service
+@@ -4,7 +4,8 @@
+ After=graphical-session-pre.target
+ 
+ [Service]
+-ExecStart=/usr/bin/sudo -n /usr/bin/credentialsd-uhid-hybrid --browser --verbose
++NoNewPrivileges=true
++ExecStart=/usr/bin/credentialsd-uhid-hybrid --browser --verbose
+ Restart=on-failure
+ RestartSec=5
+ 
+--- /dev/null
++++ b/uhid/60-credentialsd-hybrid-uhid.rules
+@@ -0,0 +1,2 @@
++# Give the active local session access to the virtual HID interface.
++SUBSYSTEM=="misc", KERNEL=="uhid", TAG+="uaccess"
+--- a/uhid/meson.build
++++ b/uhid/meson.build
+@@ -8,6 +8,7 @@
+   install_data('credentialsd-uhid.service', install_dir: prefix / 'lib/systemd/system')
+ endif
+ if get_option('uhid_hybrid')
++  install_data('60-credentialsd-hybrid-uhid.rules', install_dir: prefix / 'lib/udev/rules.d')
+   install_data('credentialsd_uhid_hybrid.py', rename: 'credentialsd-uhid-hybrid',
+     install_dir: bindir, install_mode: 'rwxr-xr-x')
+   install_data('credentialsd_uhid.py', install_dir: prefix / 'lib/credentialsd/uhid')
+--- a/uhid/70-credentialsd-uhid.rules
++++ b/uhid/70-credentialsd-uhid.rules
+@@ -1,4 +1,4 @@
+ # Match the HID parent's kernel name (USB bus, vendor and product).
+-# uaccess must precede 73-seat-late.rules. Never grant general /dev/uhid access.
++# uaccess must precede 73-seat-late.rules.
+ SUBSYSTEM=="hidraw", KERNEL=="hidraw*", SUBSYSTEMS=="hid", KERNELS=="0003:FFFF:C0D1.*", TAG+="uaccess"
+ SUBSYSTEM=="hidraw", KERNEL=="hidraw*", SUBSYSTEMS=="hid", KERNELS=="0003:FFFF:C0D2.*", TAG+="uaccess"
+--- a/uhid/credentialsd_uhid_hybrid.py
++++ b/uhid/credentialsd_uhid_hybrid.py
+@@ -2,8 +2,8 @@
+ # SPDX-License-Identifier: LGPL-3.0-only
+ """Expose credentialsd's original phone/hybrid backend as a virtual FIDO2 key.
+ 
+-Run in a terminal: sudo credentialsd-uhid-hybrid [--hint create] [--ble-local].
+-Only opening /dev/uhid needs root. The QR/CTAP/Bluetooth code runs as SUDO_UID.
++Run in a terminal: credentialsd-uhid-hybrid [--hint create] [--ble-local].
++The active desktop session opens /dev/uhid using its udev access grant.
+ """
+ from __future__ import annotations
+ 
+@@ -308,7 +308,7 @@
+         if args.gui or args.browser:
+             os.environ.update(display)
+             if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+-                raise SystemExit("The Qt dialog needs a desktop display. Preserve DISPLAY or WAYLAND_DISPLAY when using sudo.")
++                raise SystemExit("The Qt dialog needs a desktop display. Import DISPLAY or WAYLAND_DISPLAY into the user service environment.")
+             try:
+                 from credentialsd_uhid_qt import run_dialog
+             except ImportError:
+--- a/uhid/HYBRID.md
++++ b/uhid/HYBRID.md
+@@ -30,8 +30,10 @@
+ ```sh
+ sudo modprobe uhid
+ sudo udevadm control --reload-rules
++sudo udevadm trigger --action=add --subsystem-match=misc --sysname-match=uhid
++sudo udevadm settle
+ sudo systemctl start bluetooth.service
+-sudo credentialsd-uhid-hybrid
++credentialsd-uhid-hybrid
+ ```
+ 
+ Scan the terminal QR with the phone, keep Bluetooth enabled on both devices,
+@@ -40,7 +42,7 @@
+ Use a test account first. For a registration-oriented QR hint:
+ 
+ ```sh
+-sudo credentialsd-uhid-hybrid --hint create
++credentialsd-uhid-hybrid --hint create
+ ```
+ 
+ ### Qt pairing dialog
+@@ -50,15 +52,14 @@
+ (`libqrencode.so.4`). From your desktop session, run:
+ 
+ ```sh
+-sudo --preserve-env=DISPLAY,WAYLAND_DISPLAY,XAUTHORITY credentialsd-uhid-hybrid --gui
++credentialsd-uhid-hybrid --gui
+ ```
+ 
+ Choose **Sign in** or **Create passkey**, select **Show QR code**, then scan it
+ with your phone. Once the browser can see the virtual key, the dialog replaces
+ the QR with instructions to select **USB security key**. **Cancel** ends the
+ session and **Try again** generates a new QR. Pass `--ble-local` to allow direct
+-BLE with WebSocket fallback. Sudo must allow preserving the display variables
+-for this command if your session requires them.
++BLE with WebSocket fallback.
+ 
+ ### Transport and session behavior
+ 
+@@ -73,7 +74,7 @@
+ encrypted tunnel). To enable the upstream direct BLE option with fallback:
+ 
+ ```sh
+-sudo credentialsd-uhid-hybrid --ble-local
++credentialsd-uhid-hybrid --ble-local
+ ```
+ 
+ This sets `CREDSD_ENABLE_HYBRID_BLE_TRANSPORT=true` in the child; it selects the
+@@ -104,11 +105,8 @@
+   responses cannot satisfy a subsequent request.
+ * KEEPALIVE reports PROCESSING; the upstream raw channel does not expose a
+   reliable UP_NEEDED status. There is no emulated touch, PIN, biometric or UV.
+-* Root is used only to open `/dev/uhid`. The isolated Python launcher drops all
+-  UID/GID privileges before imports of third-party modules, QR generation,
+-  Bluetooth/network access and the daemon subprocess. The child inherits only
+-  its private IPC socket, not the UHID descriptor. No general `/dev/uhid` access,
+-  world-writable hidraw rule, setuid executable or socket listener is installed.
++* The frontend opens UHID as the desktop user. The child inherits only its
++  private IPC socket.
+ * Virtual identity is VID ffff / PID c0d2 / serial credentialsd-hybrid. udev
+   grants the active local session access to that hidraw node, and native
+   credentialsd discovery filters its own virtual identity to prevent loops.
+@@ -156,16 +154,10 @@
+ 
+ ### One-time setup on Arch
+ 
+-The user unit runs the isolated launcher via sudo to open UHID, then the
+-launcher drops privileges before creating the GUI or contacting the phone.
+-An administrator can authorize only this invocation using
+-`sudo visudo -f /etc/sudoers.d/credentialsd-hybrid-browser`.
+-Replace alice with the desktop login in this example:
+-
+-```sudoers
+-Defaults!/usr/bin/credentialsd-uhid-hybrid env_keep += "DISPLAY WAYLAND_DISPLAY XAUTHORITY"
+-alice ALL=(root) NOPASSWD: /usr/bin/credentialsd-uhid-hybrid --browser --verbose
+-```
++The user unit runs as your desktop account. The hybrid package grants the active
++local user access to /dev/uhid via udev. Other processes running as that user
++can also create virtual HID devices. The service needs no sudoers entry.
++If you added a dedicated rule for the previous release, remove that grant.
+ 
+ From the desktop session, close any manual bridge first and run:
+ 
+@@ -173,6 +165,8 @@
+ sudo modprobe uhid
+ sudo systemctl start bluetooth.service
+ sudo udevadm control --reload-rules
++sudo udevadm trigger --action=add --subsystem-match=misc --sysname-match=uhid
++sudo udevadm settle
+ systemctl --user daemon-reload
+ systemctl --user enable --now credentialsd-hybrid-browser.service
+ journalctl --user -u credentialsd-hybrid-browser.service -f

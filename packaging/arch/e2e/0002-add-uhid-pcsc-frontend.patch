@@ -1,0 +1,1300 @@
+From 212a914a757014d4af372c09304d60053f2c3e8e Mon Sep 17 00:00:00 2001
+From: Codex <codex@local.invalid>
+Date: Thu, 15 Oct 2026 12:09:27 +0900
+Subject: [PATCH] feat: add opt-in PCSC to UHID CTAP2 frontend without browser
+ extensions
+
+---
+ credentialsd/src/credential_service/usb.rs |  15 +-
+ meson.build                                |  10 +-
+ meson.options                              |   6 +-
+ uhid/70-credentialsd-uhid.rules            |   2 +
+ uhid/README.md                             | 184 +++++++++
+ uhid/credentialsd-uhid.conf                |   1 +
+ uhid/credentialsd-uhid.service             |  38 ++
+ uhid/credentialsd_uhid.py                  | 443 ++++++++++++++++++++
+ uhid/meson.build                           |  15 +
+ uhid/tests/check_uapi.c                    |  15 +
+ uhid/tests/test_uhid.py                    | 444 +++++++++++++++++++++
+ 11 files changed, 1169 insertions(+), 4 deletions(-)
+ create mode 100644 uhid/70-credentialsd-uhid.rules
+ create mode 100644 uhid/README.md
+ create mode 100644 uhid/credentialsd-uhid.conf
+ create mode 100644 uhid/credentialsd-uhid.service
+ create mode 100644 uhid/credentialsd_uhid.py
+ create mode 100644 uhid/meson.build
+ create mode 100644 uhid/tests/check_uapi.c
+ create mode 100644 uhid/tests/test_uhid.py
+
+diff --git a/credentialsd/src/credential_service/usb.rs b/credentialsd/src/credential_service/usb.rs
+index 3cd4362..6b58033 100644
+--- a/credentialsd/src/credential_service/usb.rs
++++ b/credentialsd/src/credential_service/usb.rs
+@@ -10,7 +10,7 @@ use libwebauthn::{
+     proto::CtapError,
+     transport::{
+         Channel, ChannelSettings, Device,
+-        hid::{HidDevice, channel::HidChannelHandle},
++        hid::{HidDevice, channel::HidChannelHandle, device::HidBackendDevice},
+     },
+     webauthn::{WebAuthn, error::WebAuthnError},
+ };
+@@ -55,6 +55,19 @@ impl InProcessUsbHandler {
+ 
+         match result {
+             Ok(hid_devices) => {
++                // The UHID frontend owns a PC/SC connection. Discovering it
++                // again over HID would duplicate the native NFC provider and
++                // could race access to the same card. Do not hide real keys.
++                let hid_devices: Vec<_> = hid_devices
++                    .into_iter()
++                    .filter(|device| match &device.backend {
++                        HidBackendDevice::HidApiDevice(info) => {
++                            !(info.vendor_id() == 0xffff
++                                && info.product_id() == 0xc0d1
++                                && info.serial_number() == Some("credentialsd-pcsc"))
++                        }
++                    })
++                    .collect();
+                 if hid_devices.is_empty() {
+                     super::cancellable_sleep(Duration::from_millis(50), cancellation).await?;
+                     Ok(UsbStateInternal::Waiting)
+diff --git a/meson.build b/meson.build
+index 534404a..13f12bd 100644
+--- a/meson.build
++++ b/meson.build
+@@ -38,13 +38,19 @@ subdir('doc')
+ subdir('dbus')
+ subdir('portal')
+ subdir('systemd')
+-subdir('webext')
++if get_option('browser_extensions')
++  subdir('webext')
++endif
+ 
+ subdir('demo_client')
+ 
++if get_option('uhid_pcsc')
++  subdir('uhid')
++endif
++
+ # Don't run blueprint-compiler tests
+ 
+ # add_test_setup('skip_subproject_tests',
+ #   is_default: true,
+ #   exclude_suites: ['blueprint-compiler']
+-# )
+\ No newline at end of file
++# )
+diff --git a/meson.options b/meson.options
+index c10c493..dc992e3 100644
+--- a/meson.options
++++ b/meson.options
+@@ -1,3 +1,7 @@
++option('uhid_pcsc', type: 'boolean', value: false,
++  description: 'Install the opt-in PC/SC to virtual FIDO HID frontend')
++option('browser_extensions', type: 'boolean', value: true,
++  description: 'Build the experimental browser extension and native messaging host')
+ option(
+   'profile',
+   type: 'combo',
+@@ -21,4 +25,4 @@ option(
+   type: 'boolean',
+   value: false,
+   description: 'Whether to perform an offline build with Cargo. Defaults to false to download crates from registries.',
+-)
+\ No newline at end of file
++)
+diff --git a/uhid/70-credentialsd-uhid.rules b/uhid/70-credentialsd-uhid.rules
+new file mode 100644
+index 0000000..8b72cd5
+--- /dev/null
++++ b/uhid/70-credentialsd-uhid.rules
+@@ -0,0 +1,2 @@
++# uaccess must precede 73-seat-late.rules. Never grant general /dev/uhid access.
++SUBSYSTEM=="hidraw", KERNEL=="hidraw*", ATTRS{uniq}=="credentialsd-pcsc", TAG+="uaccess"
+diff --git a/uhid/README.md b/uhid/README.md
+new file mode 100644
+index 0000000..ec3d720
+--- /dev/null
++++ b/uhid/README.md
+@@ -0,0 +1,184 @@
++# credentialsd UHID frontend (experimental)
++
++This adds a **PC/SC FIDO2 security-key transport** to credentialsd's source
++distribution. It uses the same architectural idea as
++[token2-fido-bridge](https://github.com/token2/token2-fido-bridge), inspected at
++`408cf5419d80047147103cd6de85c204f23d6557`.
++The implementation is original Python code; PC/SC/APDU exchange is delegated to
++Yubico's maintained `python-fido2` library, not copied from the C++ PoC.
++
++## Architecture and scope
++
++```mermaid
++flowchart TD
++  B[Unmodified WebAuthn browser] --> H[Kernel HID and UHID]
++  H --> U[credentialsd-uhid]
++  U --> P[python-fido2 PC/SC transport]
++  P --> C[FIDO2 smartcard or NFC key]
++```
++
++The existing credentialsd JSON/D-Bus portal and GTK UI remain a separate native
++application path. **This is an additional provider frontend, not an adapter to
++the existing JSON portal.** A CTAP request contains `clientDataHash`, not the
++original `clientDataJSON`, challenge or browser origin. Recovering those bytes
++from the hash is impossible. Fabricating an origin/challenge would invalidate
++signatures or undermine origin validation; this bridge does neither.
++
++The browser validates origin/RP ID and constructs client data. The card still
++stores keys, checks PIN/UV/UP, signs the original client-data hash, and implements
++CTAP extensions. Browser-provided PIN protocol messages pass through directly.
++No private keys or PINs are stored by this service. PIN entry is the browser's
++security-key UI, not credentialsd-ui.
++
++## Compatibility boundaries
++
++| Target | Expected behavior | Validation in this delivery |
++| --- | --- | --- |
++| Native Linux Firefox with WebAuthn/HID | External security-key path | Needs hardware/browser testing |
++| Native Chromium, Chrome, Brave, Edge, Vivaldi with WebAuthn/HID | External security-key path | Needs hardware/browser testing |
++| Other Linux browsers with CTAP2/HID WebAuthn support | Same standard transport | Needs per-browser testing |
++| Flatpak/Snap browser | Requires its sandbox to expose the virtual hidraw node | Not validated; uaccess alone does not grant sandbox permissions |
++| Platform-only requests (`authenticatorAttachment: "platform"`) | External key is ineligible | Intentionally unsupported |
++| Conditional/autofill passkey UI | Browser-specific; no guarantee of discovery | Not validated |
++| CTAP1/U2F-only keys or clients | NMSG is advertised; MSG is rejected | Intentionally unsupported |
++| Software/TPM passkey storage, phone/hybrid provider via credentialsd | Not supplied by this PC/SC bridge | Out of scope of this patch |
++| Non-Linux browsers | UHID is Linux-specific | Unsupported |
++
++This cannot honestly guarantee **every browser**. It avoids browser changes and
++extensions for browsers that already implement the standard external-key path.
++The PoC's upstream report of Chromium and Snap Firefox testing is evidence for
++the architectural approach, not a test result for this implementation.
++
++## Implementation details
++
++* Fixed 64-byte FIDO report descriptor, bounded 7609-byte messages, 128
++  continuation packets, bounded channel allocation, fragment timeouts and
++  sequence validation.
++* One card operation at a time. Another channel receives CHANNEL_BUSY, including
++  while the first channel is still sending fragments. INIT is supported on the
++  broadcast channel and for resynchronisation of allocated channels.
++* CANCEL is channel-bound and has no HID response. It signals the PC/SC backend
++  while the main loop continues to process reports. A resynchronised operation
++  cannot send a stale final response onto a new transaction.
++* Keepalive status is forwarded and repeated every 100 ms while a command is
++  pending, even if the card only announces changes of status.
++* Command deadline (120 seconds by default) requests cancellation; a command
++  still blocked 5 seconds later terminates the service. A 30-second systemd
++  watchdog also covers blocked card discovery/probing. A single synchronous
++  PC/SC driver call cannot be forcibly interrupted safely from a Python thread;
++  process termination is the hard stop.
++* The virtual key exists only while a CTAP2-capable card is connected. Idle
++  removal checks happen every 500 ms; operation errors also remove the device.
++  Idle checks call `SCardStatus` through pyscard's `getATR`, not `getInfo`, to
++  avoid changing the authenticator's stateful getNextAssertion sequence.
++* `getInfo` transport is changed to `usb` and maxMsgSize is capped at 7609.
++  `U2F_V2` is removed from versions because this frontend does not implement MSG.
++  The AAGUID and security capabilities are preserved. All non-getInfo responses
++  pass through unchanged, including CTAP error status bytes.
++* Identity is local VID `ffff`, PID `c0d1`, uniq `credentialsd-pcsc`; it is not
++  a claim to own an assigned USB VID. credentialsd's native HID provider skips
++  this exact tuple to avoid duplicate card discovery via the virtual USB path.
++* One service instance, one selected card. If several readers exist, select one
++  with `--reader`. Do not run token2-fido-bridge and this bridge on the same card,
++  or concurrently operate that card through the native credentialsd NFC path.
++
++## Build and install on Arch Linux
++
++The accompanying PKGBUILD pins credentialsd v0.3.1 to commit
++`861e04c504aa10debff7648a16ff5e3adc94bbf0`. It builds two packages:
++
++* `credentialsd`: existing daemon and UI, with the virtual-key exclusion.
++* `credentialsd-uhid`: optional PC/SC bridge, service, module-load and udev files.
++
++The recipe disables the experimental browser extensions. It does not install
++an extension, change browser settings, enable a service, or modify the browser.
++Build as a regular user, never with sudo:
++
++```bash
++sudo pacman -S --needed base-devel git
++makepkg -s
++sudo pacman -U ./credentialsd-0.3.1-2-*.pkg.tar.zst \
++  ./credentialsd-uhid-0.3.1-2-*.pkg.tar.zst
++sudo modprobe uhid
++sudo udevadm control --reload-rules
++sudo systemctl enable --now pcscd.socket credentialsd-uhid.service
++```
++
++If a dependency is not available from the configured repositories, install it
++through the usual Arch/AUR workflow first; this recipe does not run an AUR
++helper. Module loading and service enabling are explicit administrator actions.
++The `uhid` module-load file takes effect on subsequent boots.
++
++Read-only diagnostics:
++
++```bash
++systemctl status credentialsd-uhid.service
++journalctl -u credentialsd-uhid.service -n 50 --no-pager
++ls -l /dev/uhid /dev/hidraw*
++```
++
++To select a reader, use `sudo systemctl edit credentialsd-uhid.service`:
++
++```ini
++[Service]
++ExecStart=
++ExecStart=/usr/bin/credentialsd-uhid --reader "Reader name substring"
++```
++
++Then `sudo systemctl restart credentialsd-uhid.service`.
++This is a root system service because `/dev/uhid` lets the holder create arbitrary
++HID devices. It deliberately keeps `/dev/uhid` root-only; it never sets mode 0666
++or gives a desktop user general UHID access. Its device allowlist contains only
++`/dev/uhid`; PC/SC goes through pcscd's Unix socket. The udev rule grants
++seat-based `uaccess` only to this virtual **hidraw** device. Remote/headless
++sessions without an active seat may require a separately reviewed ACL.
++
++Manual debug mode (after stopping the service):
++
++```bash
++sudo systemctl stop credentialsd-uhid.service
++sudo install -d -m 700 /run/credentialsd-uhid
++sudo /usr/bin/credentialsd-uhid --reader "Reader name substring"
++```
++
++## Acceptance tests on the target machine
++
++1. With no card: no virtual key in `fido2-token -L` (from Arch `libfido2`).
++2. Insert a FIDO2 card: one virtual key appears and its hidraw node is accessible
++   to the active desktop user. Remove it: it disappears within about 500 ms
++   while idle. A blocked command may instead require its cancellation deadline.
++3. In native Firefox, open https://webauthn.io, select the security-key flow,
++   register, then authenticate. Repeat in a separate profile of each Chromium
++   browser. Keep the card on the reader until the operation finishes.
++4. Repeat with residentKey required and userVerification required, if the real
++   card supports these features. Test incorrect PIN and a later correct PIN;
++   never treat a successful mock test as evidence that physical UV works.
++5. Cancel in the browser during a touch/PIN wait. The command must end without a
++   second concurrent PC/SC call. Register/authenticate again afterwards.
++6. Unplug the reader or remove the card during a command. Check removal and
++   reconnect behavior, then authenticate with the same credential again.
++7. Test excludeCredentials, a wrong RP ID, getNextAssertion with several accounts,
++   multiple tabs, and a separate native USB key connected at the same time.
++8. For a sandboxed browser, inspect its actual hidraw/u2f permissions and repeat
++   these tests. This package does not silently grant broad device permissions.
++
++Local regression tests do not need UHID, root, pcscd or a card:
++
++```bash
++PYTHONPATH=uhid python3 -m unittest discover -s uhid/tests -v
++```
++
++`python-fido2` is required for the independent HID/CTAP client test and CBOR
++encoding. Runtime additionally needs `python-pyscard`, `pcsclite` and `pcscd`.
++
++## Removal
++
++```bash
++sudo systemctl disable --now credentialsd-uhid.service
++sudo pacman -R credentialsd-uhid
++sudo udevadm control --reload-rules
++```
++
++Disabling/uninstalling the bridge does not delete credentials on the real card.
++Revert/reinstall the unpatched credentialsd package if the native HID exclusion
++is no longer wanted.
+diff --git a/uhid/credentialsd-uhid.conf b/uhid/credentialsd-uhid.conf
+new file mode 100644
+index 0000000..e602abc
+--- /dev/null
++++ b/uhid/credentialsd-uhid.conf
+@@ -0,0 +1 @@
++uhid
+diff --git a/uhid/credentialsd-uhid.service b/uhid/credentialsd-uhid.service
+new file mode 100644
+index 0000000..81340cd
+--- /dev/null
++++ b/uhid/credentialsd-uhid.service
+@@ -0,0 +1,38 @@
++[Unit]
++Description=credentialsd PC/SC FIDO2 virtual HID frontend
++Requires=pcscd.socket
++After=pcscd.socket systemd-udevd.service
++ConditionPathExists=/dev/uhid
++
++[Service]
++Type=notify
++NotifyAccess=main
++WatchdogSec=30
++ExecStart=/usr/bin/credentialsd-uhid
++Restart=on-failure
++RestartSec=2
++TimeoutStopSec=10
++RuntimeDirectory=credentialsd-uhid
++RuntimeDirectoryMode=0700
++UMask=0077
++LimitCORE=0
++NoNewPrivileges=yes
++CapabilityBoundingSet=
++AmbientCapabilities=
++ProtectSystem=strict
++ProtectHome=yes
++PrivateTmp=yes
++PrivateDevices=no
++DevicePolicy=closed
++DeviceAllow=/dev/uhid rw
++RestrictAddressFamilies=AF_UNIX
++RestrictSUIDSGID=yes
++RestrictRealtime=yes
++LockPersonality=yes
++MemoryDenyWriteExecute=yes
++ProtectKernelTunables=yes
++ProtectKernelModules=yes
++ProtectControlGroups=yes
++
++[Install]
++WantedBy=multi-user.target
+diff --git a/uhid/credentialsd_uhid.py b/uhid/credentialsd_uhid.py
+new file mode 100644
+index 0000000..50005f0
+--- /dev/null
++++ b/uhid/credentialsd_uhid.py
+@@ -0,0 +1,443 @@
++#!/usr/bin/python3
++# SPDX-License-Identifier: LGPL-3.0-only
++"""Opt-in PC/SC -> CTAPHID frontend for credentialsd. No WebAuthn JSON shim.
++
++Only transport metadata in authenticatorGetInfo is adapted. Signed data, PIN
++protocols, credential IDs and all other CTAP payloads pass through unchanged.
++The protocol engine is independent of the kernel/PCSC for deterministic tests.
++"""
++
++from __future__ import annotations
++
++import argparse
++from dataclasses import dataclass, field
++import errno
++import fcntl
++import logging
++import os
++import queue
++import secrets
++import select
++import signal
++import socket
++import struct
++import threading
++import time
++from typing import Callable
++
++LOG = logging.getLogger("credentialsd-uhid")
++BROADCAST = 0xFFFFFFFF
++MAX_MESSAGE = 57 + 128 * 59  # 7609, 64-byte reports, 7-bit continuation sequence
++PING, INIT, CBOR, CANCEL, KEEPALIVE, ERROR = 1, 6, 16, 17, 59, 63
++INVALID_COMMAND, INVALID_LENGTH, INVALID_SEQUENCE = 1, 3, 4
++MESSAGE_TIMEOUT, CHANNEL_BUSY, INVALID_CHANNEL = 5, 6, 11
++CTAP_OTHER, CTAP_CANCELLED = 0x7F, 0x2D
++SERIAL = "credentialsd-pcsc"
++NAME = "credentialsd PCSC FIDO Bridge"
++VID, PID = 0xFFFF, 0xC0D1  # local virtual identity; no claim of a USB allocation
++
++
++def frame(cid: int, command: int, data: bytes) -> list[bytes]:
++    if len(data) > MAX_MESSAGE:
++        raise ValueError("CTAPHID payload exceeds 7609 bytes")
++    reports = [struct.pack(">IBH", cid, command | 0x80, len(data)) + data[:57]]
++    rest = data[57:]
++    for seq in range((len(rest) + 58) // 59):
++        reports.append(struct.pack(">IB", cid, seq) + rest[seq * 59:(seq + 1) * 59])
++    return [packet.ljust(64, b"\0") for packet in reports]
++
++
++@dataclass
++class Partial:
++    command: int
++    length: int
++    data: bytearray
++    updated: float
++    sequence: int = 0
++
++
++@dataclass
++class Operation:
++    cid: int
++    data: bytes
++    started: float
++    cancel: threading.Event = field(default_factory=threading.Event)
++    suppress: bool = False
++    keepalive: int = 1
++    last_keepalive: float = 0
++
++
++class HidEngine:
++    """Single physical authenticator, bounded CIDs, one transaction at a time.
++
++    All state and output are owned by the poll thread. Workers can only enqueue
++    results. INIT resynchronisation suppresses stale responses; CANCEL has no
++    HID reply and is delivered to the in-flight NFC operation's cancellation
++    event. A second caller cannot steal a fragmented or in-flight operation.
++    """
++
++    def __init__(self, backend, send: Callable[[bytes], None], *,
++                 clock=time.monotonic, timeout=120.0):
++        self.backend, self.send, self.clock = backend, send, clock
++        self.timeout = timeout
++        self.channels: dict[int, float] = {}
++        self.partial: dict[int, Partial] = {}
++        self.active: Operation | None = None
++        self.results = queue.SimpleQueue()
++        self.failed = False
++
++    def emit(self, cid, command, data):
++        for report in frame(cid, command, data):
++            self.send(report)
++
++    def error(self, cid, code):
++        self.emit(cid, ERROR, bytes([code]))
++
++    def receive(self, report: bytes):
++        # UHID_OUTPUT normally omits the report-ID byte. Some paths include 0.
++        if len(report) == 65 and report[0] == 0:
++            report = report[1:]
++        if len(report) != 64:
++            return
++        cid, tag = struct.unpack_from(">IB", report)
++        now = self.clock()
++        self.expire(now)
++        if tag & 0x80:
++            command = tag & 0x7F
++            length = struct.unpack_from(">H", report, 5)[0]
++            if command == INIT:
++                if length != 8:
++                    self.error(cid, INVALID_LENGTH)
++                    return
++                self.initialize(cid, report[7:15], now)
++                return
++        else:
++            command, length = None, 0
++
++        if cid in (0, BROADCAST) or cid not in self.channels:
++            self.error(cid, INVALID_CHANNEL)
++            return
++        self.channels[cid] = now
++        if command == CANCEL:
++            if length:
++                self.error(cid, INVALID_LENGTH)
++                return
++            # Cancellation is only valid for an in-flight CBOR transaction.
++            if self.active and self.active.cid == cid:
++                self.active.cancel.set()
++            return
++        owner = self.active.cid if self.active else next(iter(self.partial), None)
++        if owner is not None and (owner != cid or self.active is not None):
++            self.error(cid, CHANNEL_BUSY)
++            return
++
++        if command is not None:
++            if command not in (PING, CBOR):
++                self.error(cid, INVALID_COMMAND)
++                return
++            if length > MAX_MESSAGE or (command == CBOR and length == 0):
++                self.error(cid, INVALID_LENGTH)
++                return
++            if cid in self.partial:
++                self.error(cid, INVALID_SEQUENCE)
++                del self.partial[cid]
++                return
++            self.partial[cid] = Partial(command, length,
++                                        bytearray(report[7:7 + min(57, length)]), now)
++        else:
++            partial = self.partial.get(cid)
++            if partial is None or tag != partial.sequence:
++                self.partial.pop(cid, None)
++                self.error(cid, INVALID_SEQUENCE)
++                return
++            partial.sequence += 1
++            partial.updated = now
++            remaining = partial.length - len(partial.data)
++            partial.data.extend(report[5:5 + min(59, remaining)])
++
++        partial = self.partial[cid]
++        if len(partial.data) == partial.length:
++            del self.partial[cid]
++            data = bytes(partial.data)
++            if partial.command == PING:
++                self.emit(cid, PING, data)
++            else:
++                operation = Operation(cid, data, now)
++                self.active = operation
++                threading.Thread(target=self.run_operation, args=(operation,),
++                                 daemon=True, name="ctap-pcsc").start()
++
++    def initialize(self, cid, nonce, now):
++        if cid == 0 or (cid != BROADCAST and cid not in self.channels):
++            self.error(cid, INVALID_CHANNEL)
++            return
++        if cid == BROADCAST:
++            if len(self.channels) >= 32:
++                candidates = [channel for channel, last in self.channels.items()
++                              if now - last >= 3 and channel not in self.partial
++                              and (not self.active or channel != self.active.cid)]
++                if not candidates:
++                    self.error(cid, CHANNEL_BUSY)
++                    return
++                del self.channels[min(candidates, key=self.channels.get)]
++            assigned = secrets.randbelow(0xFFFFFFFE) + 1
++            while assigned in self.channels:
++                assigned = secrets.randbelow(0xFFFFFFFE) + 1
++        else:
++            assigned = cid
++            self.partial.pop(cid, None)
++            if self.active and self.active.cid == cid:
++                self.active.cancel.set()
++                self.active.suppress = True
++        self.channels[assigned] = now
++        # CTAPHID protocol=2; firmware=0.3.1; CBOR + NMSG, no fake WINK/LOCK.
++        self.emit(cid, INIT, nonce + struct.pack(">I", assigned) + b"\x02\x00\x03\x01\x0c")
++
++    def run_operation(self, operation):
++        def keepalive(status):
++            self.results.put((operation, KEEPALIVE, bytes([int(status)])))
++
++        try:
++            result = self.backend.call(operation.data, operation.cancel, keepalive)
++            if not result or len(result) > MAX_MESSAGE:
++                raise ValueError("invalid backend response length")
++            failed = False
++        except Exception:
++            # Payloads/PINs/reader names are intentionally not logged.
++            LOG.warning("PC/SC operation failed; removing virtual authenticator")
++            result, failed = bytes([CTAP_OTHER]), True
++        if operation.cancel.is_set():
++            result = bytes([CTAP_CANCELLED])
++        self.results.put((operation, CBOR, (result, failed)))
++
++    def expire(self, now):
++        for cid, partial in list(self.partial.items()):
++            if now - partial.updated >= 3.0:
++                del self.partial[cid]
++                self.error(cid, MESSAGE_TIMEOUT)
++        busy_cid = self.active.cid if self.active else None
++        for cid, last in list(self.channels.items()):
++            if cid != busy_cid and cid not in self.partial and now - last >= 300:
++                del self.channels[cid]
++
++    def poll(self):
++        now = self.clock()
++        self.expire(now)
++        while not self.results.empty():
++            operation, command, result = self.results.get()
++            if self.active is not operation:
++                continue
++            if command == CBOR:
++                data, failed = result
++                self.active = None
++                self.channels[operation.cid] = now
++                self.failed |= failed
++                if not operation.suppress:
++                    self.emit(operation.cid, CBOR, data)
++            else:
++                operation.keepalive = result[0]
++        if self.active:
++            elapsed = now - self.active.started
++            if not self.active.suppress and now - self.active.last_keepalive >= 0.1:
++                self.emit(self.active.cid, KEEPALIVE, bytes([self.active.keepalive]))
++                self.active.last_keepalive = now
++            if elapsed >= self.timeout:
++                self.active.cancel.set()
++            if elapsed >= self.timeout + 5:
++                # A blocked driver must not be followed by a concurrent PCSC call.
++                # Terminate the service process, close UHID and let systemd restart.
++                raise TimeoutError("PC/SC did not finish after cancellation")
++
++
++# Linux uapi linux/uhid.h: packed structs, native byte order, no native padding.
++# sizeof(uhid_event) = 4 + sizeof(uhid_create2_req) = 4380.
++EVENT_SIZE = 4380
++DESTROY, OUTPUT, GET_REPORT, GET_REPORT_REPLY = 1, 6, 9, 10
++CREATE2, INPUT2, SET_REPORT, SET_REPORT_REPLY = 11, 12, 13, 14
++REPORT_DESCRIPTOR = bytes.fromhex(
++    "06d0f10901a1010920150026ff00750895408102"
++    "0921150026ff00750895409102c0")
++
++
++def create_event():
++    header = struct.pack("=128s64s64sHHIIII", NAME.encode(), b"credentialsd/pcsc",
++                         SERIAL.encode(), len(REPORT_DESCRIPTOR), 3, VID, PID, 1, 0)
++    return struct.pack("=I", CREATE2) + header + REPORT_DESCRIPTOR
++
++
++class Uhid:
++    def __init__(self, path="/dev/uhid"):
++        self.fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)
++        try:
++            self.write(create_event())
++        except BaseException:
++            os.close(self.fd)
++            raise
++
++    def write(self, event):
++        # Kernel accepts short writes of complete events and zero-extends them.
++        while True:
++            try:
++                if os.write(self.fd, event) != len(event):
++                    raise OSError("short UHID write")
++                return
++            except BlockingIOError:
++                if not select.select([], [self.fd], [], 1)[1]:
++                    raise TimeoutError("UHID write timed out")
++
++    def send(self, report):
++        if len(report) != 64:
++            raise ValueError("invalid HID report length")
++        self.write(struct.pack("=IH", INPUT2, len(report)) + report)
++
++    def receive(self, timeout=0.05):
++        if not select.select([self.fd], [], [], timeout)[0]:
++            return None
++        event = os.read(self.fd, EVENT_SIZE)
++        if not event:
++            raise OSError("UHID closed")
++        event = event.ljust(EVENT_SIZE, b"\0")
++        kind = struct.unpack_from("=I", event)[0]
++        if kind == OUTPUT:
++            size = struct.unpack_from("=H", event, 4100)[0]
++            report_type = event[4102]
++            if size <= 4096 and report_type == 1:
++                return event[4:4 + size]
++        elif kind == GET_REPORT:
++            request_id = struct.unpack_from("=I", event, 4)[0]
++            self.write(struct.pack("=IIHH", GET_REPORT_REPLY, request_id,
++                                   errno.EOPNOTSUPP, 0))
++        elif kind == SET_REPORT:
++            request_id = struct.unpack_from("=I", event, 4)[0]
++            self.write(struct.pack("=IIH", SET_REPORT_REPLY, request_id,
++                                   errno.EOPNOTSUPP))
++        return None
++
++    def close(self):
++        try:
++            self.write(struct.pack("=I", DESTROY))
++        finally:
++            os.close(self.fd)
++
++
++def adapt_get_info(response: bytes) -> bytes:
++    from fido2 import cbor
++    if not response or response[0] != 0:
++        return response
++    info = cbor.decode(response[1:])
++    info[9] = ["usb"]  # Browser must save the virtual transport, not "nfc".
++    info[5] = min(info.get(5, 1024), MAX_MESSAGE)
++    info[1] = [version for version in info[1] if version != "U2F_V2"]
++    return b"\0" + cbor.encode(info)
++
++
++class PcscBackend:
++    def __init__(self, device):
++        self.device = device
++        self.next_probe = time.monotonic() + 0.5
++
++    def call(self, data, cancel, keepalive):
++        from fido2.hid import CTAPHID
++        response = self.device.call(CTAPHID.CBOR, data, cancel, keepalive)
++        return adapt_get_info(response) if data == b"\x04" else response
++
++    def present(self):
++        now = time.monotonic()
++        if now < self.next_probe:
++            return True
++        self.next_probe = now + 0.5
++        try:
++            return bool(self.device.get_atr())
++        except Exception:
++            return False
++
++    def close(self):
++        self.device.close()
++
++
++def discover(reader_filter):
++    from fido2.hid import CAPABILITY
++    from fido2.pcsc import CtapPcscDevice
++    for device in CtapPcscDevice.list_devices(reader_filter):
++        if device.capabilities & CAPABILITY.CBOR:
++            return PcscBackend(device)
++        device.close()
++    return None
++
++
++def notify_systemd(message):
++    address = os.environ.get("NOTIFY_SOCKET")
++    if address:
++        if address.startswith("@"):
++            address = "\0" + address[1:]
++        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notification:
++            notification.sendto(message.encode("ascii"), address)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--reader", default="", help="case-sensitive PC/SC reader name substring")
++    parser.add_argument("--timeout", type=float, default=120,
++                        help="cancel PC/SC command after this many seconds (default: 120)")
++    parser.add_argument("--lock-file", default="/run/credentialsd-uhid/bridge.lock")
++    args = parser.parse_args()
++    if not 1 <= args.timeout <= 600:
++        parser.error("--timeout must be between 1 and 600 seconds")
++    logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
++    # Keep dependency traffic logging disabled: it can contain sensitive data.
++    logging.getLogger("fido2").setLevel(logging.WARNING)
++    logging.getLogger("smartcard").setLevel(logging.WARNING)
++    from fido2.pcsc import CtapPcscDevice  # noqa: F401; fail before exposing a device
++    stopped = threading.Event()
++    for signum in (signal.SIGINT, signal.SIGTERM):
++        signal.signal(signum, lambda *_: stopped.set())
++    # systemd creates this directory. Manual invocations must create it too.
++    with open(args.lock_file, "a", encoding="ascii") as lock:
++        try:
++            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        except BlockingIOError:
++            parser.exit(1, "another credentialsd-uhid instance owns the reader\n")
++        # Check permissions once; never expose an always-present ghost key.
++        fd = os.open("/dev/uhid", os.O_RDWR | os.O_CLOEXEC)
++        os.close(fd)
++        notify_systemd("READY=1")
++        while not stopped.is_set():
++            notify_systemd("WATCHDOG=1")
++            try:
++                backend = discover(args.reader)
++            except Exception:
++                LOG.warning("PC/SC unavailable; retrying")
++                stopped.wait(2)
++                continue
++            if backend is None:
++                stopped.wait(0.5)
++                continue
++            device = None
++            engine = None
++            try:
++                device = Uhid()
++                engine = HidEngine(backend, device.send, timeout=args.timeout)
++                LOG.info("FIDO2 card connected; virtual security key created")
++                while not stopped.is_set():
++                    notify_systemd("WATCHDOG=1")
++                    report = device.receive()
++                    if report is not None:
++                        engine.receive(report)
++                    engine.poll()
++                    if engine.failed or (engine.active is None and not backend.present()):
++                        break
++            finally:
++                if engine and engine.active:
++                    engine.active.cancel.set()
++                if device:
++                    device.close()
++                # No concurrent close()/transmit(). On an unfinished operation,
++                # process teardown releases PCSC after the daemon worker exits.
++                if not engine or engine.active is None:
++                    backend.close()
++                LOG.info("Virtual security key removed")
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/uhid/meson.build b/uhid/meson.build
+new file mode 100644
+index 0000000..58f74a8
+--- /dev/null
++++ b/uhid/meson.build
+@@ -0,0 +1,15 @@
++install_data(
++  'credentialsd_uhid.py',
++  rename: 'credentialsd-uhid',
++  install_dir: bindir,
++  install_mode: 'rwxr-xr-x',
++)
++install_data('credentialsd-uhid.service', install_dir: prefix / 'lib/systemd/system')
++install_data('70-credentialsd-uhid.rules', install_dir: prefix / 'lib/udev/rules.d')
++install_data('credentialsd-uhid.conf', install_dir: prefix / 'lib/modules-load.d')
++install_data('README.md', install_dir: prefix / 'share/doc/credentialsd/uhid')
++python_uhid = find_program('python3')
++test('credentialsd-uhid protocol tests', python_uhid,
++  args: ['-m', 'unittest', 'discover', '-s', meson.current_source_dir() / 'tests', '-v'],
++  env: ['PYTHONPATH=' + meson.current_source_dir()],
++)
+diff --git a/uhid/tests/check_uapi.c b/uhid/tests/check_uapi.c
+new file mode 100644
+index 0000000..c52890c
+--- /dev/null
++++ b/uhid/tests/check_uapi.c
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: LGPL-3.0-only */
++/* The Python wire layout must match the target kernel's public packed ABI. */
++#include <stddef.h>
++#include <linux/uhid.h>
++
++_Static_assert(sizeof(struct uhid_event) == 4380, "UHID event ABI changed");
++_Static_assert(offsetof(struct uhid_event, u.create2.rd_data) == 280, "descriptor offset");
++_Static_assert(offsetof(struct uhid_event, u.create2.uniq) == 196, "unique ID offset");
++_Static_assert(offsetof(struct uhid_event, u.create2.rd_size) == 260, "size offset");
++_Static_assert(offsetof(struct uhid_event, u.output.size) == 4100, "output size offset");
++_Static_assert(offsetof(struct uhid_event, u.output.rtype) == 4102, "report type offset");
++_Static_assert(UHID_CREATE2 == 11 && UHID_INPUT2 == 12, "event numbers");
++_Static_assert(UHID_OUTPUT_REPORT == 1, "output report number");
++
++int main(void) { return 0; }
+diff --git a/uhid/tests/test_uhid.py b/uhid/tests/test_uhid.py
+new file mode 100644
+index 0000000..66c27e4
+--- /dev/null
++++ b/uhid/tests/test_uhid.py
+@@ -0,0 +1,444 @@
++# SPDX-License-Identifier: LGPL-3.0-only
++"""Protocol/security regression tests. No real credentials or device required."""
++import queue
++import socket
++import struct
++import threading
++import time
++import unittest
++from unittest.mock import patch
++
++import credentialsd_uhid as u
++
++
++def unpack(reports):
++    cid, tag, length = struct.unpack_from(">IBH", reports[0])
++    data = reports[0][7:]
++    for seq, report in enumerate(reports[1:]):
++        assert struct.unpack_from(">IB", report) == (cid, seq)
++        data += report[5:]
++    return cid, tag & 127, data[:length]
++
++
++def initial(cid, command, length, payload=b""):
++    return (struct.pack(">IBH", cid, command | 128, length) + payload).ljust(64, b"\0")
++
++
++class Backend:
++    def __init__(self):
++        self.calls = []
++        self.response = b"\0\xa0"
++        self.started = threading.Event()
++        self.release = threading.Event()
++        self.release.set()
++        self.cancel = None
++
++    def call(self, data, cancel, keepalive):
++        self.calls.append(data)
++        self.cancel = cancel
++        keepalive(2)
++        self.started.set()
++        self.release.wait(2)
++        return self.response
++
++
++class EngineTest(unittest.TestCase):
++    def setUp(self):
++        self.backend = Backend()
++        self.sent = []
++        self.now = 10.0
++        self.engine = u.HidEngine(self.backend, self.sent.append, clock=lambda: self.now)
++        self.cid = self.new_channel()
++
++    def new_channel(self):
++        self.engine.receive(initial(u.BROADCAST, u.INIT, 8, b"12345678"))
++        cid, command, data = unpack(self.sent)
++        self.assertEqual((cid, command, data[:8]), (u.BROADCAST, u.INIT, b"12345678"))
++        self.assertEqual(len(data), 17)
++        self.assertEqual(data[-1], 0x0C)
++        self.sent.clear()
++        return struct.unpack_from(">I", data, 8)[0]
++
++    def send(self, command, data=b"", cid=None):
++        for report in u.frame(self.cid if cid is None else cid, command, data):
++            self.engine.receive(report)
++
++    def finish(self):
++        deadline = time.monotonic() + 2
++        while self.engine.active and time.monotonic() < deadline:
++            self.engine.poll()
++            time.sleep(0.001)
++        self.assertIsNone(self.engine.active)
++
++    def tearDown(self):
++        self.backend.release.set()
++        self.finish()
++
++    def test_ping_fragment_boundaries(self):
++        for length in (0, 1, 57, 58, 116, 117, 1024, u.MAX_MESSAGE):
++            with self.subTest(length=length):
++                data = bytes(i % 251 for i in range(length))
++                self.send(u.PING, data)
++                self.assertEqual(unpack(self.sent), (self.cid, u.PING, data))
++                self.sent.clear()
++
++    def test_maximum_length_and_sequence(self):
++        reports = u.frame(self.cid, u.PING, b"a" * u.MAX_MESSAGE)
++        self.assertEqual(len(reports), 129)
++        self.assertEqual(reports[-1][4], 127)
++        with self.assertRaises(ValueError):
++            u.frame(self.cid, u.PING, b"a" * (u.MAX_MESSAGE + 1))
++
++    def test_oversize_incoming_is_rejected(self):
++        self.engine.receive(initial(self.cid, u.CBOR, u.MAX_MESSAGE + 1))
++        self.assertEqual(unpack(self.sent)[1:], (u.ERROR, b"\x03"))
++        self.assertFalse(self.engine.partial)
++
++    def test_invalid_sequence_drops_partial(self):
++        reports = u.frame(self.cid, u.PING, b"x" * 100)
++        self.engine.receive(reports[0])
++        self.engine.receive(reports[1][:4] + b"\x01" + reports[1][5:])
++        self.assertEqual(unpack(self.sent)[1:], (u.ERROR, b"\x04"))
++        self.assertFalse(self.engine.partial)
++
++    def test_partial_timeout(self):
++        self.engine.receive(u.frame(self.cid, u.PING, b"x" * 100)[0])
++        self.now += 3
++        self.engine.poll()
++        self.assertEqual(unpack(self.sent)[1:], (u.ERROR, b"\x05"))
++        self.assertFalse(self.engine.partial)
++
++    def test_unallocated_channel(self):
++        self.send(u.PING, b"x", cid=0x123)
++        self.assertEqual(unpack(self.sent)[1:], (u.ERROR, b"\x0b"))
++
++    def test_zero_channel_init(self):
++        self.send(u.INIT, b"12345678", cid=0)
++        self.assertEqual(unpack(self.sent)[1:], (u.ERROR, b"\x0b"))
++
++    def test_broadcast_only_accepts_init(self):
++        self.send(u.PING, b"x", cid=u.BROADCAST)
++        self.assertEqual(unpack(self.sent)[1:], (u.ERROR, b"\x0b"))
++
++    def test_cid_collision_and_reserved_ids(self):
++        # Collision is retried; 0 and ffffffff are outside randbelow's range.
++        with patch.object(u.secrets, "randbelow", side_effect=[self.cid - 1, 42]):
++            self.assertEqual(self.new_channel(), 43)
++
++    def test_channel_allocation_bounded(self):
++        for _ in range(31):
++            self.new_channel()
++        self.send(u.INIT, b"12345678", cid=u.BROADCAST)
++        self.assertEqual(unpack(self.sent)[1:], (u.ERROR, b"\x06"))
++        self.assertEqual(len(self.engine.channels), 32)
++
++    def test_idle_cids_expire(self):
++        self.now += 300
++        self.engine.poll()
++        self.assertFalse(self.engine.channels)
++
++    def test_channel_pressure_reclaims_idle_channel(self):
++        for _ in range(31):
++            self.new_channel()
++        self.now += 3
++        self.new_channel()
++        self.assertEqual(len(self.engine.channels), 32)
++        self.assertNotIn(self.cid, self.engine.channels)
++
++    def test_optional_zero_report_id(self):
++        report = u.frame(self.cid, u.PING, b"abc")[0]
++        self.engine.receive(b"\0" + report)
++        self.assertEqual(unpack(self.sent)[2], b"abc")
++
++    def test_malformed_report_lengths_ignored(self):
++        for size in (0, 1, 5, 63, 66, 512):
++            self.engine.receive(b"x" * size)
++        self.assertFalse(self.sent)
++
++    def test_unadvertised_commands_rejected(self):
++        for command in (3, 4, 8, 59, 63, 64):
++            self.send(command)
++            self.assertEqual(unpack(self.sent)[1:], (u.ERROR, b"\x01"))
++            self.sent.clear()
++
++    def test_empty_cbor_rejected(self):
++        self.send(u.CBOR)
++        self.assertEqual(unpack(self.sent)[1:], (u.ERROR, b"\x03"))
++        self.assertFalse(self.backend.calls)
++
++    def test_cbor_preserves_payload_and_status(self):
++        for payload in (b"\x01\xa0", b"\x02\xa0", b"\x06\xa0", b"\x08", b"\x40\xa0"):
++            self.backend.response = b"\x31"
++            self.send(u.CBOR, payload)
++            self.finish()
++            self.assertEqual(self.backend.calls[-1], payload)
++            self.assertEqual(unpack(self.sent[-1:])[1:], (u.CBOR, b"\x31"))
++            self.sent.clear()
++
++    def test_busy_while_fragmenting(self):
++        other = self.new_channel()
++        self.engine.receive(u.frame(self.cid, u.PING, b"x" * 100)[0])
++        self.send(u.PING, b"x", cid=other)
++        self.assertEqual(unpack(self.sent), (other, u.ERROR, b"\x06"))
++
++    def test_cancel_has_no_reply_and_is_not_sent_by_another_cid(self):
++        other = self.new_channel()
++        self.backend.release.clear()
++        self.send(u.CBOR, b"\x01\xa0")
++        self.assertTrue(self.backend.started.wait(1))
++        self.send(u.CANCEL, cid=other)
++        self.assertFalse(self.backend.cancel.is_set())
++        self.assertFalse(self.sent)
++        self.send(u.CANCEL)
++        self.assertTrue(self.backend.cancel.is_set())
++        self.assertFalse(self.sent)
++        self.backend.release.set()
++        self.finish()
++        self.assertEqual(unpack(self.sent[-1:])[1:], (u.CBOR, b"\x2d"))
++
++    def test_no_concurrent_card_calls(self):
++        other = self.new_channel()
++        self.backend.release.clear()
++        self.send(u.CBOR, b"\x04")
++        self.assertTrue(self.backend.started.wait(1))
++        self.send(u.CBOR, b"\x04", cid=other)
++        self.assertEqual(unpack(self.sent), (other, u.ERROR, b"\x06"))
++        self.assertEqual(len(self.backend.calls), 1)
++        self.sent.clear()
++
++    def test_keepalive_repeats_even_when_card_reports_only_status_changes(self):
++        self.backend.release.clear()
++        self.send(u.CBOR, b"\x01\xa0")
++        self.assertTrue(self.backend.started.wait(1))
++        for _ in range(3):
++            self.now += 0.11
++            self.engine.poll()
++        self.assertEqual(len(self.sent), 3)
++        for report in self.sent:
++            self.assertEqual(unpack([report])[1:], (u.KEEPALIVE, b"\x02"))
++        self.sent.clear()
++
++    def test_init_resync_suppresses_stale_response(self):
++        self.backend.release.clear()
++        self.send(u.CBOR, b"\x01\xa0")
++        self.assertTrue(self.backend.started.wait(1))
++        self.send(u.INIT, b"87654321")
++        self.assertEqual(unpack(self.sent)[1], u.INIT)
++        self.assertTrue(self.backend.cancel.is_set())
++        self.sent.clear()
++        self.backend.release.set()
++        self.finish()
++        self.assertFalse(self.sent)
++
++    def test_backend_failure_disconnects(self):
++        with patch.object(self.backend, "call", side_effect=OSError("card removed")):
++            self.send(u.CBOR, b"\x04")
++            self.finish()
++        self.assertTrue(self.engine.failed)
++        self.assertEqual(unpack(self.sent[-1:])[1:], (u.CBOR, b"\x7f"))
++
++    def test_timeout_requests_cancel_before_hard_failure(self):
++        self.backend.release.clear()
++        self.send(u.CBOR, b"\x04")
++        self.assertTrue(self.backend.started.wait(1))
++        self.now += 120
++        self.engine.poll()
++        self.assertTrue(self.backend.cancel.is_set())
++        self.now += 5
++        with self.assertRaises(TimeoutError):
++            self.engine.poll()
++        self.now -= 5
++        self.sent.clear()
++
++
++class InteropTest(unittest.TestCase):
++    """Use Yubico's independent parser/client instead of our own frame decoder."""
++
++    def test_hid_client_ping_fragmentation_and_get_info(self):
++        from fido2 import cbor
++        from fido2.ctap2 import Ctap2
++        from fido2.hid import CtapHidDevice
++        from fido2.hid.base import HidDescriptor, parse_report_descriptor
++
++        self.assertEqual(parse_report_descriptor(u.REPORT_DESCRIPTOR), (64, 64))
++        info = {1: ["FIDO_2_1", "U2F_V2"], 3: b"a" * 16,
++                4: {"rk": True, "clientPin": True}, 5: 65535,
++                6: [1, 2], 9: ["nfc"], 0x80: b"vendor-data"}
++        backend = Backend()
++        backend.response = u.adapt_get_info(b"\0" + cbor.encode(info))
++
++        class Connection:
++            def __init__(self):
++                self.sent = queue.Queue()
++                self.engine = u.HidEngine(backend, self.sent.put)
++
++            def write_packet(self, report):
++                self.engine.receive(report)
++
++            def read_packet(self):
++                deadline = time.monotonic() + 3
++                while time.monotonic() < deadline:
++                    self.engine.poll()
++                    try:
++                        return self.sent.get(timeout=0.01)
++                    except queue.Empty:
++                        pass
++                raise TimeoutError("in-memory CTAP client stalled")
++
++            def close(self):
++                pass
++
++        descriptor = HidDescriptor("memory", u.VID, u.PID, 64, 64, u.NAME, u.SERIAL)
++        client = CtapHidDevice(descriptor, Connection())
++        self.assertEqual(client.capabilities, 0x0C)
++        for length in (0, 58, 117, 2048, u.MAX_MESSAGE):
++            data = bytes(i % 256 for i in range(length))
++            self.assertEqual(client.ping(data), data)
++        ctap = Ctap2(client)
++        self.assertEqual(ctap.info.transports, ["usb"])
++        self.assertEqual(ctap.info.versions, ["FIDO_2_1"])
++        self.assertEqual(ctap.info.max_msg_size, u.MAX_MESSAGE)
++        self.assertTrue(ctap.info.options["clientPin"])
++        adapted = cbor.decode(backend.response[1:])
++        self.assertEqual(adapted[0x80], b"vendor-data")
++        self.assertEqual(adapted[3], b"a" * 16)
++
++    def test_get_info_error_status_untouched(self):
++        self.assertEqual(u.adapt_get_info(b"\x01"), b"\x01")
++
++    def test_registration_and_real_signature_roundtrip_with_synthetic_card(self):
++        # This validates CTAP interoperability/signature integrity, NOT hardware
++        # PIN/UV. The temporary test key is never used by the production bridge.
++        import hashlib
++        from cryptography.hazmat.primitives import hashes
++        from cryptography.hazmat.primitives.asymmetric import ec
++        from fido2 import cbor
++        from fido2.cose import ES256
++        from fido2.ctap2 import Ctap2
++        from fido2.hid import CtapHidDevice
++        from fido2.hid.base import HidDescriptor
++        from fido2.server import Fido2Server
++        from fido2.webauthn import (
++            AttestedCredentialData, AttestationObject, AuthenticatorData,
++            CollectedClientData, RegistrationResponse,
++            AuthenticatorAttestationResponse, AuthenticationResponse,
++            AuthenticatorAssertionResponse,
++        )
++        private = ec.generate_private_key(ec.SECP256R1())
++        credential_id = b"temporary-test-credential"
++        credential = AttestedCredentialData.create(
++            b"\0" * 16, credential_id, ES256.from_cryptography_key(private.public_key()))
++        rp_hash = hashlib.sha256(b"example.com").digest()
++
++        class SyntheticCard:
++            def call(self, command, data, cancel, keepalive):
++                if data == b"\x04":
++                    response = {1: ["FIDO_2_0"], 3: b"\0" * 16, 5: 1024, 9: ["nfc"]}
++                elif data[0] == 1:
++                    request = cbor.decode(data[1:])
++                    assert request[2]["id"] == "example.com"
++                    auth = AuthenticatorData.create(
++                        rp_hash, AuthenticatorData.FLAG.UP | AuthenticatorData.FLAG.AT,
++                        0, credential)
++                    response = {1: "none", 2: auth, 3: {}}
++                elif data[0] == 2:
++                    request = cbor.decode(data[1:])
++                    assert request[1] == "example.com"
++                    auth = AuthenticatorData.create(rp_hash, AuthenticatorData.FLAG.UP, 1)
++                    signature = private.sign(auth + request[2], ec.ECDSA(hashes.SHA256()))
++                    response = {1: {"id": credential_id, "type": "public-key"},
++                                2: auth, 3: signature}
++                else:
++                    return b"\x01"
++                return b"\0" + cbor.encode(response)
++
++        class Connection:
++            def __init__(self):
++                self.sent = queue.Queue()
++                self.engine = u.HidEngine(u.PcscBackend(SyntheticCard()), self.sent.put)
++
++            def write_packet(self, data):
++                self.engine.receive(data)
++
++            def read_packet(self):
++                deadline = time.monotonic() + 3
++                while time.monotonic() < deadline:
++                    self.engine.poll()
++                    try:
++                        return self.sent.get(timeout=0.01)
++                    except queue.Empty:
++                        pass
++                raise TimeoutError("synthetic card timed out")
++
++        descriptor = HidDescriptor("memory", u.VID, u.PID, 64, 64, u.NAME, u.SERIAL)
++        client = Ctap2(CtapHidDevice(descriptor, Connection()))
++        server = Fido2Server({"id": "example.com", "name": "Test RP"})
++        creation, state = server.register_begin({"id": b"tester", "name": "Test"})
++        client_data = CollectedClientData.create(
++            "webauthn.create", creation.public_key.challenge, "https://example.com")
++        made = client.make_credential(
++            client_data.hash, {"id": "example.com", "name": "Test RP"},
++            {"id": b"tester", "name": "Test"}, [{"type": "public-key", "alg": -7}])
++        registered = server.register_complete(state, RegistrationResponse(
++            raw_id=credential_id, response=AuthenticatorAttestationResponse(
++                client_data=client_data, attestation_object=AttestationObject.create(
++                    made.fmt, made.auth_data, made.att_stmt))))
++        options, state = server.authenticate_begin([registered.credential_data])
++        client_data = CollectedClientData.create(
++            "webauthn.get", options.public_key.challenge, "https://example.com")
++        assertion = client.get_assertion("example.com", client_data.hash,
++                                        [{"id": credential_id, "type": "public-key"}])
++        response = AuthenticationResponse(raw_id=credential_id,
++            response=AuthenticatorAssertionResponse(client_data=client_data,
++                authenticator_data=assertion.auth_data, signature=assertion.signature))
++        verified = server.authenticate_complete(state, [registered.credential_data], response)
++        self.assertEqual(verified.credential_id, credential_id)
++        # Signature verification must fail if the original client hash changes.
++        changed = CollectedClientData.create(
++            "webauthn.get", options.public_key.challenge, "https://example.com", extra=True)
++        modified = AuthenticationResponse(raw_id=credential_id,
++            response=AuthenticatorAssertionResponse(client_data=changed,
++                authenticator_data=assertion.auth_data, signature=assertion.signature))
++        with self.assertRaisesRegex(ValueError, "Invalid signature"):
++            server.authenticate_complete(state, [registered.credential_data], modified)
++
++    def test_uhid_create_abi_layout(self):
++        event = u.create_event()
++        self.assertEqual(len(event), 4 + 276 + len(u.REPORT_DESCRIPTOR))
++        self.assertEqual(struct.unpack_from("=I", event)[0], u.CREATE2)
++        self.assertEqual(event[196:260].rstrip(b"\0"), u.SERIAL.encode())
++        self.assertEqual(struct.unpack_from("=HHII", event, 260),
++                         (len(u.REPORT_DESCRIPTOR), 3, u.VID, u.PID))
++
++    def test_kernel_output_event_without_and_with_report_id(self):
++        for prefix in (b"", b"\0"):
++            with self.subTest(prefix=prefix):
++                kernel, daemon = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
++                try:
++                    device = u.Uhid.__new__(u.Uhid)
++                    device.fd = daemon.fileno()
++                    report = prefix + initial(123, u.PING, 3, b"abc")
++                    event = (struct.pack("=I", u.OUTPUT) + report.ljust(4096, b"\0")
++                             + struct.pack("=HB", len(report), 1))
++                    kernel.send(event)
++                    self.assertEqual(device.receive(), report)
++                finally:
++                    daemon.close()
++                    kernel.close()
++
++    def test_kernel_feature_report_gets_explicit_error(self):
++        kernel, daemon = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
++        try:
++            device = u.Uhid.__new__(u.Uhid)
++            device.fd = daemon.fileno()
++            kernel.send(struct.pack("=IIBB", u.GET_REPORT, 123, 0, 0))
++            self.assertIsNone(device.receive())
++            self.assertEqual(struct.unpack("=IIHH", kernel.recv(100)),
++                             (u.GET_REPORT_REPLY, 123, u.errno.EOPNOTSUPP, 0))
++        finally:
++            daemon.close()
++            kernel.close()
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.51.1
+

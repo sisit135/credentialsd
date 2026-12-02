@@ -44,6 +44,18 @@ impl InternalHybridHandler {
     }
 }
 
+/// Shared by the WebAuthn/D-Bus frontend and the raw CTAP/HID frontend.
+pub(crate) fn hybrid_transports() -> CableTransports {
+    if std::env::var("CREDSD_ENABLE_HYBRID_BLE_TRANSPORT")
+        .map(|s| s.to_lowercase() == "true")
+        .unwrap_or_default()
+    {
+        CableTransports::CloudAssistedOrLocal
+    } else {
+        CableTransports::CloudAssistedOnly
+    }
+}
+
 impl HybridHandler for InternalHybridHandler {
     fn start(
         &self,
@@ -62,15 +74,7 @@ impl HybridHandler for InternalHybridHandler {
                     QrCodeOperationHint::GetAssertionRequest
                 }
             };
-            let hybrid_transports = if std::env::var("CREDSD_ENABLE_HYBRID_BLE_TRANSPORT")
-                .map(|s| s.to_lowercase() == "true")
-                .unwrap_or_default()
-            {
-                CableTransports::CloudAssistedOrLocal
-            } else {
-                CableTransports::CloudAssistedOnly
-            };
-            let mut device = match CableQrCodeDevice::new_transient(hint, hybrid_transports) {
+            let mut device = match CableQrCodeDevice::new_transient(hint, hybrid_transports()) {
                 Ok(device) => device,
                 Err(err) => {
                     tracing::error!("Failed to create caBLE QR code device: {:?}", err);

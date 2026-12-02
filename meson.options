@@ -1,3 +1,9 @@
+option('uhid_pcsc', type: 'boolean', value: false,
+  description: 'Install the opt-in PC/SC to virtual FIDO HID frontend')
+option('uhid_hybrid', type: 'boolean', value: false,
+  description: 'Install the opt-in original hybrid backend to virtual FIDO HID frontend')
+option('browser_extensions', type: 'boolean', value: true,
+  description: 'Build the experimental browser extension and native messaging host')
 option(
   'profile',
   type: 'combo',

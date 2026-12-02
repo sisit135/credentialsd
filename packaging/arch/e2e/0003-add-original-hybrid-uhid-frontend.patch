@@ -1,0 +1,1160 @@
+From 82a834da64cf5dba6a6bd86265ec11f3a9fdb2fc Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Thu, 15 Oct 2026 21:43:29 +0900
+Subject: [PATCH] feat: expose original hybrid phone backend through virtual
+ FIDO HID
+
+---
+ credentialsd/src/credential_service/hybrid.rs |  22 +-
+ credentialsd/src/credential_service/usb.rs    |  12 +-
+ credentialsd/src/main.rs                      |  13 +
+ credentialsd/src/uhid_hybrid.rs               | 226 ++++++++++++++
+ meson.build                                   |   2 +-
+ meson.options                                 |   2 +
+ uhid/70-credentialsd-uhid.rules               |   1 +
+ uhid/HYBRID.md                                | 118 +++++++
+ uhid/README.md                                |   5 +
+ uhid/credentialsd_uhid.py                     |  37 ++-
+ uhid/credentialsd_uhid_hybrid.py              | 290 ++++++++++++++++++
+ uhid/meson.build                              |  22 +-
+ uhid/tests/test_hybrid.py                     | 195 ++++++++++++
+ 13 files changed, 913 insertions(+), 32 deletions(-)
+ create mode 100644 credentialsd/src/uhid_hybrid.rs
+ create mode 100644 uhid/HYBRID.md
+ create mode 100644 uhid/credentialsd_uhid_hybrid.py
+ create mode 100644 uhid/tests/test_hybrid.py
+
+diff --git a/credentialsd/src/credential_service/hybrid.rs b/credentialsd/src/credential_service/hybrid.rs
+index 4d18cac..5226718 100644
+--- a/credentialsd/src/credential_service/hybrid.rs
++++ b/credentialsd/src/credential_service/hybrid.rs
+@@ -44,6 +44,18 @@ impl InternalHybridHandler {
+     }
+ }
+ 
++/// Shared by the WebAuthn/D-Bus frontend and the raw CTAP/HID frontend.
++pub(crate) fn hybrid_transports() -> CableTransports {
++    if std::env::var("CREDSD_ENABLE_HYBRID_BLE_TRANSPORT")
++        .map(|s| s.to_lowercase() == "true")
++        .unwrap_or_default()
++    {
++        CableTransports::CloudAssistedOrLocal
++    } else {
++        CableTransports::CloudAssistedOnly
++    }
++}
++
+ impl HybridHandler for InternalHybridHandler {
+     fn start(
+         &self,
+@@ -62,15 +74,7 @@ impl HybridHandler for InternalHybridHandler {
+                     QrCodeOperationHint::GetAssertionRequest
+                 }
+             };
+-            let hybrid_transports = if std::env::var("CREDSD_ENABLE_HYBRID_BLE_TRANSPORT")
+-                .map(|s| s.to_lowercase() == "true")
+-                .unwrap_or_default()
+-            {
+-                CableTransports::CloudAssistedOrLocal
+-            } else {
+-                CableTransports::CloudAssistedOnly
+-            };
+-            let mut device = match CableQrCodeDevice::new_transient(hint, hybrid_transports) {
++            let mut device = match CableQrCodeDevice::new_transient(hint, hybrid_transports()) {
+                 Ok(device) => device,
+                 Err(err) => {
+                     tracing::error!("Failed to create caBLE QR code device: {:?}", err);
+diff --git a/credentialsd/src/credential_service/usb.rs b/credentialsd/src/credential_service/usb.rs
+index 6b58033..3a06a26 100644
+--- a/credentialsd/src/credential_service/usb.rs
++++ b/credentialsd/src/credential_service/usb.rs
+@@ -55,16 +55,18 @@ impl InProcessUsbHandler {
+ 
+         match result {
+             Ok(hid_devices) => {
+-                // The UHID frontend owns a PC/SC connection. Discovering it
+-                // again over HID would duplicate the native NFC provider and
+-                // could race access to the same card. Do not hide real keys.
++                // Do not rediscover our own PC/SC or hybrid frontend. Native
++                // providers could otherwise duplicate/race the same session.
+                 let hid_devices: Vec<_> = hid_devices
+                     .into_iter()
+                     .filter(|device| match &device.backend {
+                         HidBackendDevice::HidApiDevice(info) => {
+                             !(info.vendor_id() == 0xffff
+-                                && info.product_id() == 0xc0d1
+-                                && info.serial_number() == Some("credentialsd-pcsc"))
++                                && matches!(
++                                    (info.product_id(), info.serial_number()),
++                                    (0xc0d1, Some("credentialsd-pcsc"))
++                                        | (0xc0d2, Some("credentialsd-hybrid"))
++                                ))
+                         }
+                     })
+                     .collect();
+diff --git a/credentialsd/src/main.rs b/credentialsd/src/main.rs
+index d64aab0..4049f7b 100644
+--- a/credentialsd/src/main.rs
++++ b/credentialsd/src/main.rs
+@@ -2,6 +2,7 @@ mod credential_service;
+ mod dbus;
+ mod gateway;
+ mod model;
++mod uhid_hybrid;
+ mod webauthn;
+ 
+ use std::error::Error;
+@@ -20,6 +21,18 @@ pub const DBUS_SERVICE_NAME: &str = "xyz.iinuwa.credentialsd.Credentials";
+ 
+ #[tokio::main]
+ async fn main() {
++    if std::env::args().nth(1).as_deref() == Some("--uhid-hybrid") {
++        // Never let RUST_LOG=trace expose CTAP/PIN data or the QR secret.
++        tracing_subscriber::fmt()
++            .with_max_level(tracing::Level::ERROR)
++            .with_writer(std::io::stderr)
++            .init();
++        if uhid_hybrid::run().await.is_err() {
++            eprintln!("Hybrid HID session ended with an error.");
++            std::process::exit(1);
++        }
++        return;
++    }
+     // Initialize logger
+     tracing_subscriber::fmt::init();
+ 
+diff --git a/credentialsd/src/uhid_hybrid.rs b/credentialsd/src/uhid_hybrid.rs
+new file mode 100644
+index 0000000..5100992
+--- /dev/null
++++ b/credentialsd/src/uhid_hybrid.rs
+@@ -0,0 +1,226 @@
++// SPDX-License-Identifier: LGPL-3.0-only
++//! Raw CTAP frontend to the SAME caBLE transport used by InternalHybridHandler.
++//! Private inherited socketpair only; no network listener or new D-Bus API.
++//! Wire: u32 BE length (including type), type byte, opaque bytes.
++//! Parent: C=request, X=cancel. Child: Q=QR, I=initial getInfo, R=response.
++
++use std::{io, os::fd::FromRawFd, time::Duration};
++
++use libwebauthn::{
++    proto::ctap2::{
++        Ctap2CommandCode,
++        cbor::{CborRequest, CborResponse},
++    },
++    transport::{
++        Channel, ChannelSettings, Device,
++        cable::qr_code_device::{CableQrCodeDevice, QrCodeOperationHint},
++    },
++};
++use tokio::{
++    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
++    net::UnixStream,
++    sync::mpsc,
++    time::timeout,
++};
++
++const MAX_MESSAGE: usize = 7609;
++const DEADLINE: Duration = Duration::from_secs(120);
++type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
++
++fn invalid() -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, "invalid hybrid bridge frame")
++}
++
++async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
++    let size = reader.read_u32().await? as usize;
++    if !(1..=MAX_MESSAGE + 1).contains(&size) {
++        return Err(invalid());
++    }
++    let mut data = vec![0; size];
++    reader.read_exact(&mut data).await?;
++    Ok(data)
++}
++
++async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), tag: u8, data: &[u8]) -> Result<()> {
++    if data.len() > MAX_MESSAGE {
++        return Err(invalid().into());
++    }
++    timeout(Duration::from_secs(3), async {
++        writer.write_u32((data.len() + 1) as u32).await?;
++        writer.write_u8(tag).await?;
++        writer.write_all(data).await
++    })
++    .await??;
++    Ok(())
++}
++
++fn request(data: &[u8]) -> Option<CborRequest> {
++    let (&command, encoded_data) = data.split_first()?;
++    Some(CborRequest {
++        command: Ctap2CommandCode::try_from(command).ok()?,
++        // No WebAuthn JSON conversion: preserve clientDataHash, PIN/UV, all CBOR.
++        encoded_data: encoded_data.to_vec(),
++    })
++}
++
++fn response_bytes(response: CborResponse) -> Vec<u8> {
++    let mut bytes = vec![u8::from(response.status_code)];
++    if let Some(data) = response.data {
++        bytes.extend(data);
++    }
++    bytes
++}
++
++async fn exchange(channel: &mut impl Channel, data: &[u8]) -> Result<Vec<u8>> {
++    let Some(request) = request(data) else {
++        // Unknown commands cannot be represented by this version of libwebauthn.
++        return Ok(vec![0x01]); // CTAP1_ERR_INVALID_COMMAND
++    };
++    channel.cbor_send(&request, DEADLINE).await?;
++    Ok(response_bytes(channel.cbor_recv(DEADLINE).await?))
++}
++
++async fn session(
++    writer: &mut (impl AsyncWrite + Unpin),
++    incoming: &mut mpsc::Receiver<io::Result<Vec<u8>>>,
++    hint: QrCodeOperationHint,
++) -> Result<()> {
++    let mut device = CableQrCodeDevice::new_transient(
++        hint,
++        crate::credential_service::hybrid::hybrid_transports(),
++    )?;
++    write_frame(writer, b'Q', device.qr_code.to_string().as_bytes()).await?;
++    // Dropping this owned channel aborts its handshake/tunnel task, including
++    // during cancellation. Do not reuse it after a timed-out CTAP transaction.
++    let connect = async {
++        let mut channel = device.channel(ChannelSettings::default()).await?;
++        let info = exchange(&mut channel, &[0x04]).await?;
++        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((channel, info))
++    };
++    let (mut channel, info) = tokio::select! {
++        result = timeout(DEADLINE, connect) => result??,
++        _ = incoming.recv() => return Err(invalid().into()),
++    };
++    if info.first() != Some(&0) {
++        return Err(invalid().into());
++    }
++    write_frame(writer, b'I', &info).await?;
++    loop {
++        let frame = tokio::select! {
++            frame = incoming.recv() => match frame {
++                Some(frame) => frame?,
++                None => return Ok(()),
++            },
++            // CableChannel's receive waits on cancellation-safe mpsc/watch
++            // receivers. EOF, an unsolicited response, or idle timeout ends the
++            // session. No polling CTAP command can disturb authenticator state.
++            _ = channel.cbor_recv(Duration::from_secs(300)) => return Ok(()),
++        };
++        if frame.first() != Some(&b'C') || frame.len() < 2 {
++            return Err(invalid().into());
++        }
++        let response = tokio::select! {
++            result = timeout(DEADLINE, exchange(&mut channel, &frame[1..])) => result??,
++            control = incoming.recv() => {
++                // There is no public caBLE cancel method. Tear down the tunnel
++                // so a late assertion can never satisfy a subsequent command.
++                if matches!(control, Some(Ok(ref data)) if data.as_slice() == b"X") {
++                    drop(channel);
++                    write_frame(writer, b'R', &[0x2d]).await?;
++                    return Ok(());
++                }
++                return Err(invalid().into());
++            }
++        };
++        write_frame(writer, b'R', &response).await?;
++    }
++}
++
++pub(crate) async fn run() -> Result<()> {
++    let args: Vec<_> = std::env::args().collect();
++    if args.len() != 4 {
++        return Err(invalid().into());
++    }
++    let fd: i32 = args[2].parse()?;
++    if fd < 3 {
++        return Err(invalid().into());
++    }
++    let hint = match args[3].as_str() {
++        "get" => QrCodeOperationHint::GetAssertionRequest,
++        "create" => QrCodeOperationHint::MakeCredential,
++        _ => return Err(invalid().into()),
++    };
++    // Internal mode: ownership of this socket fd is transferred by the launcher.
++    let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
++    socket.set_nonblocking(true)?;
++    let (mut reader, mut writer) = UnixStream::from_std(socket)?.into_split();
++    let (tx, mut rx) = mpsc::channel(1);
++    // A dedicated reader avoids cancelling read_exact halfway through a frame
++    // when a CTAP response wins select! against an incoming cancellation.
++    let reader_task = tokio::spawn(async move {
++        loop {
++            let frame = read_frame(&mut reader).await;
++            let failed = frame.is_err();
++            if tx.send(frame).await.is_err() || failed {
++                break;
++            }
++        }
++    });
++    let result = session(&mut writer, &mut rx, hint).await;
++    reader_task.abort();
++    result
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use libwebauthn::proto::CtapError;
++
++    #[test]
++    fn raw_requests_preserve_client_data_hash_and_all_cbor_bytes() {
++        // Unknown CBOR keys/non-canonical encodings must not be normalized.
++        for command in [1, 2, 4, 6, 7, 8, 9, 10, 11, 12, 13, 0x40, 0x41] {
++            let mut bytes = vec![command, 0xa2, 0x02, 0x58, 0x20];
++            bytes.extend(0..32);
++            bytes.extend([0x18, 0x63, 0xf5]);
++            assert_eq!(request(&bytes).unwrap().ctap_hid_data(), bytes);
++        }
++        assert!(request(&[]).is_none());
++        assert!(request(&[0xff]).is_none());
++    }
++
++    #[test]
++    fn response_preserves_every_status_byte_and_signed_body() {
++        for status in 0..=255 {
++            assert_eq!(
++                response_bytes(CborResponse {
++                    status_code: CtapError::from(status),
++                    data: Some(vec![0xaa, 0x55]),
++                }),
++                vec![status, 0xaa, 0x55]
++            );
++        }
++    }
++
++    #[tokio::test]
++    async fn socket_frames_round_trip_and_reject_unbounded_allocations() {
++        let mut wire = Vec::new();
++        write_frame(&mut wire, b'C', &[0x02, 0xa0]).await.unwrap();
++        assert_eq!(
++            read_frame(&mut wire.as_slice()).await.unwrap(),
++            b"C\x02\xa0"
++        );
++        for size in [0u32, 7611, u32::MAX] {
++            assert!(
++                read_frame(&mut size.to_be_bytes().as_slice())
++                    .await
++                    .is_err()
++            );
++        }
++        assert!(
++            read_frame(&mut b"\0\0\0\x03C\x02".as_slice())
++                .await
++                .is_err()
++        );
++    }
++}
+diff --git a/meson.build b/meson.build
+index 13f12bd..0f8111d 100644
+--- a/meson.build
++++ b/meson.build
+@@ -44,7 +44,7 @@ endif
+ 
+ subdir('demo_client')
+ 
+-if get_option('uhid_pcsc')
++if get_option('uhid_pcsc') or get_option('uhid_hybrid')
+   subdir('uhid')
+ endif
+ 
+diff --git a/meson.options b/meson.options
+index dc992e3..2950207 100644
+--- a/meson.options
++++ b/meson.options
+@@ -1,5 +1,7 @@
+ option('uhid_pcsc', type: 'boolean', value: false,
+   description: 'Install the opt-in PC/SC to virtual FIDO HID frontend')
++option('uhid_hybrid', type: 'boolean', value: false,
++  description: 'Install the opt-in original hybrid backend to virtual FIDO HID frontend')
+ option('browser_extensions', type: 'boolean', value: true,
+   description: 'Build the experimental browser extension and native messaging host')
+ option(
+diff --git a/uhid/70-credentialsd-uhid.rules b/uhid/70-credentialsd-uhid.rules
+index 8b72cd5..9f1d543 100644
+--- a/uhid/70-credentialsd-uhid.rules
++++ b/uhid/70-credentialsd-uhid.rules
+@@ -1,2 +1,3 @@
+ # uaccess must precede 73-seat-late.rules. Never grant general /dev/uhid access.
+ SUBSYSTEM=="hidraw", KERNEL=="hidraw*", ATTRS{uniq}=="credentialsd-pcsc", TAG+="uaccess"
++SUBSYSTEM=="hidraw", KERNEL=="hidraw*", ATTRS{uniq}=="credentialsd-hybrid", TAG+="uaccess"
+diff --git a/uhid/HYBRID.md b/uhid/HYBRID.md
+new file mode 100644
+index 0000000..a461cf4
+--- /dev/null
++++ b/uhid/HYBRID.md
+@@ -0,0 +1,118 @@
++# Original hybrid backend through virtual HID (experimental)
++
++`credentialsd-uhid-hybrid` exposes a connected phone as an external USB FIDO2
++security key, through Linux UHID. The browser uses its own WebAuthn/CTAPHID stack;
++it needs no credentialsd browser extension or D-Bus portal integration.
++
++Data path:
++
++1. Browser produces CTAPHID/CTAP CBOR, including its original clientDataHash.
++2. The Python frontend reassembles CTAPHID on `/dev/uhid`.
++3. A private inherited socketpair carries bounded binary frames to
++   `credentialsd --uhid-hybrid FD get|create` running as the desktop user.
++4. The daemon uses `CableQrCodeDevice` and `CableChannel::cbor_send/cbor_recv`
++   from the SAME pinned libwebauthn dependency as the original hybrid handler.
++5. The phone's status, authenticatorData, signature, PIN/UV messages and other
++   CBOR response bytes return unchanged. Browser-generated hashes are never
++   reconstructed from WebAuthn JSON or recalculated by credentialsd.
++
++The raw path bypasses the high-level WebAuthn request adapter, which requires
++origin/challenge/clientDataJSON that cannot be recovered from a CTAP hash.
++The original D-Bus/GTK frontend still exists for its existing clients. This PoC
++uses a terminal QR, not the GTK flow controller. No caBLE crypto, BLE proximity,
++tunnel routing, or phone protocol implementation is replaced.
++
++## Run on Arch
++
++Install both split packages from PKGBUILD, then run from a terminal in your
++normal desktop session:
++
++```sh
++sudo modprobe uhid
++sudo udevadm control --reload-rules
++sudo systemctl start bluetooth.service
++sudo credentialsd-uhid-hybrid
++```
++
++Scan the terminal QR with the phone, keep Bluetooth enabled on both devices,
++wait for "Phone connected", then select **USB/security key** in the browser.
++Select the phone credential and approve with the phone's normal verification.
++Use a test account first. For a registration-oriented QR hint:
++
++```sh
++sudo credentialsd-uhid-hybrid --hint create
++```
++
++The QR hint is advisory in the upstream protocol. It does not restrict later
++CTAP commands. Its effect on actual iOS/Android UX still needs hardware testing.
++The key appears only after the phone handshake and actual getInfo are received;
++starting a browser request before this is equivalent to inserting a key later.
++Phones may impose their own short session deadlines, so begin the browser
++ceremony promptly after connecting.
++
++The default uses the upstream cloud-assisted hybrid route (BLE proximity plus
++encrypted tunnel). To enable the upstream direct BLE option with fallback:
++
++```sh
++sudo credentialsd-uhid-hybrid --ble-local
++```
++
++This sets `CREDSD_ENABLE_HYBRID_BLE_TRANSPORT=true` in the child; it selects the
++same `CloudAssistedOrLocal` behavior as the original daemon. It does NOT force
++BLE-only operation. Original OOB working on a phone does not establish that
++the new USB-facing flow works on that phone/browser combination.
++
++Use Ctrl+C to stop. A disconnect, CTAPHID cancellation, resynchronisation of an
++active command, transport error, command timeout (120 s), or backend idle timeout
++(300 s) ends the phone session and removes the virtual key. Run again and scan a
++new QR. No automatic reconnect, remembered-phone store, or always-present key is
++implemented in this PoC. No need to start the PC/SC bridge service for hybrid.
++
++## Discovery, isolation and limits
++
++* The phone's real getInfo is cached for that tunnel. Only transports (`usb`),
++  maxMsgSize (capped at 7609) and unsupported U2F version advertising are adapted.
++  This avoids interrupting getNextAssertion/PIN state with probing commands.
++* Raw makeCredential, getAssertion, clientPIN and other commands supported by
++  the pinned libwebauthn enum are forwarded. Unknown commands return INVALID_COMMAND.
++* Silent getAssertion (`up=false`) is rejected with INVALID_OPTION without
++  contacting the phone, because upstream hybrid does not support preflight.
++  Browser behavior after this rejection needs end-to-end testing; the bridge
++  never invents a NO_CREDENTIALS response to an unsupported probe.
++* The first non-getInfo CTAP command binds the tunnel to one HID CID. Another
++  CID cannot access its getNextAssertion or PIN state. Discovery alone does not
++  claim the session. After cancellation the tunnel is discarded, so delayed
++  responses cannot satisfy a subsequent request.
++* KEEPALIVE reports PROCESSING; the upstream raw channel does not expose a
++  reliable UP_NEEDED status. There is no emulated touch, PIN, biometric or UV.
++* Root is used only to open `/dev/uhid`. The isolated Python launcher drops all
++  UID/GID privileges before imports of third-party modules, QR generation,
++  Bluetooth/network access and the daemon subprocess. The child inherits only
++  its private IPC socket, not the UHID descriptor. No general `/dev/uhid` access,
++  world-writable hidraw rule, setuid executable or socket listener is installed.
++* Virtual identity is VID ffff / PID c0d2 / serial credentialsd-hybrid. udev
++  grants the active local session access to that hidraw node, and native
++  credentialsd discovery filters its own virtual identity to prevent loops.
++* QR/CTAP data is not logged by the code. The launcher requires a terminal, and
++  Rust trace logging is disabled in this mode. Terminal scrollback still contains
++  the temporary QR, just as any displayed pairing code would.
++
++This is an external authenticator: platform-only requests and conditional
++autofill are outside the PoC. Sandboxed browsers additionally need HID access.
++The following acceptance tests remain to be run on actual hardware:
++
++| Backend / browser | Registration | Authentication | UV | Cancel / reconnect |
++| --- | --- | --- | --- | --- |
++| iOS / native Firefox | Pending | Pending | Pending | Pending |
++| iOS / native Chromium | Pending | Pending | Pending | Pending |
++| Android / native Firefox | Pending | Pending | Pending | Pending |
++| Android / native Chromium | Pending | Pending | Pending | Pending |
++| Direct BLE option on supported phone | Pending | Pending | Pending | Pending |
++
++Also test excludeCredentials, a large allowCredentials list, getNextAssertion,
++unsupported silent preflight, two simultaneous browser clients, phone lock,
++Bluetooth loss, terminal closure, and hidraw permission removal on logout.
++
++For diagnosis, record the package version, phone OS, browser packaging/version,
++whether "Phone connected" appeared and whether `fido2-token -L` lists
++`credentialsd Hybrid FIDO Bridge`. Do not capture the QR or credential payloads.
+diff --git a/uhid/README.md b/uhid/README.md
+index ec3d720..e15123d 100644
+--- a/uhid/README.md
++++ b/uhid/README.md
+@@ -1,5 +1,10 @@
+ # credentialsd UHID frontend (experimental)
+ 
++The separate `credentialsd-uhid-hybrid` command now exposes the original
++credentialsd phone/OOB backend through HID. See [HYBRID.md](HYBRID.md) for its
++architecture, terminal pairing, privileges and limitations. The rest of this
++document describes the older, independent PC/SC mode.
++
+ This adds a **PC/SC FIDO2 security-key transport** to credentialsd's source
+ distribution. It uses the same architectural idea as
+ [token2-fido-bridge](https://github.com/token2/token2-fido-bridge), inspected at
+diff --git a/uhid/credentialsd_uhid.py b/uhid/credentialsd_uhid.py
+index 50005f0..e7d9e5d 100644
+--- a/uhid/credentialsd_uhid.py
++++ b/uhid/credentialsd_uhid.py
+@@ -77,7 +77,7 @@ class HidEngine:
+     """
+ 
+     def __init__(self, backend, send: Callable[[bytes], None], *,
+-                 clock=time.monotonic, timeout=120.0):
++                 clock=time.monotonic, timeout=120.0, pin_channel=False):
+         self.backend, self.send, self.clock = backend, send, clock
+         self.timeout = timeout
+         self.channels: dict[int, float] = {}
+@@ -85,6 +85,8 @@ class HidEngine:
+         self.active: Operation | None = None
+         self.results = queue.SimpleQueue()
+         self.failed = False
++        self.pin_channel = pin_channel
++        self.owner = None
+ 
+     def emit(self, cid, command, data):
+         for report in frame(cid, command, data):
+@@ -162,10 +164,17 @@ class HidEngine:
+             if partial.command == PING:
+                 self.emit(cid, PING, data)
+             else:
++                # A hybrid tunnel is one authenticator session. Bind stateful
++                # commands to one CID; discovery GetInfo remains available.
++                if self.pin_channel and data != b"\x04":
++                    if self.owner is not None and self.owner != cid:
++                        self.error(cid, CHANNEL_BUSY)
++                        return
++                    self.owner = cid
+                 operation = Operation(cid, data, now)
+                 self.active = operation
+                 threading.Thread(target=self.run_operation, args=(operation,),
+-                                 daemon=True, name="ctap-pcsc").start()
++                                 daemon=True, name="ctap-backend").start()
+ 
+     def initialize(self, cid, nonce, now):
+         if cid == 0 or (cid != BROADCAST and cid not in self.channels):
+@@ -204,7 +213,7 @@ class HidEngine:
+             failed = False
+         except Exception:
+             # Payloads/PINs/reader names are intentionally not logged.
+-            LOG.warning("PC/SC operation failed; removing virtual authenticator")
++            LOG.warning("Backend operation failed; removing virtual authenticator")
+             result, failed = bytes([CTAP_OTHER]), True
+         if operation.cancel.is_set():
+             result = bytes([CTAP_CANCELLED])
+@@ -229,6 +238,11 @@ class HidEngine:
+                 continue
+             if command == CBOR:
+                 data, failed = result
++                # CANCEL/INIT may arrive after the worker queued its response.
++                # Recheck at delivery and retire stateful hybrid sessions too.
++                if operation.cancel.is_set():
++                    data = bytes([CTAP_CANCELLED])
++                    failed |= self.pin_channel
+                 self.active = None
+                 self.channels[operation.cid] = now
+                 self.failed |= failed
+@@ -246,7 +260,7 @@ class HidEngine:
+             if elapsed >= self.timeout + 5:
+                 # A blocked driver must not be followed by a concurrent PCSC call.
+                 # Terminate the service process, close UHID and let systemd restart.
+-                raise TimeoutError("PC/SC did not finish after cancellation")
++                raise TimeoutError("Backend did not finish after cancellation")
+ 
+ 
+ # Linux uapi linux/uhid.h: packed structs, native byte order, no native padding.
+@@ -259,17 +273,20 @@ REPORT_DESCRIPTOR = bytes.fromhex(
+     "0921150026ff00750895409102c0")
+ 
+ 
+-def create_event():
+-    header = struct.pack("=128s64s64sHHIIII", NAME.encode(), b"credentialsd/pcsc",
+-                         SERIAL.encode(), len(REPORT_DESCRIPTOR), 3, VID, PID, 1, 0)
++def create_event(name=NAME, serial=SERIAL, product=PID):
++    header = struct.pack("=128s64s64sHHIIII", name.encode(), b"credentialsd/bridge",
++                         serial.encode(), len(REPORT_DESCRIPTOR), 3, VID, product, 1, 0)
+     return struct.pack("=I", CREATE2) + header + REPORT_DESCRIPTOR
+ 
+ 
+ class Uhid:
+-    def __init__(self, path="/dev/uhid"):
+-        self.fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)
++    def __init__(self, path="/dev/uhid", *, fd=None, name=NAME, serial=SERIAL, product=PID):
++        # An already-open fd allows the hybrid launcher to drop root before
++        # loading dependencies, opening Bluetooth, or contacting the phone.
++        self.fd = fd if fd is not None else os.open(
++            path, os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)
+         try:
+-            self.write(create_event())
++            self.write(create_event(name, serial, product))
+         except BaseException:
+             os.close(self.fd)
+             raise
+diff --git a/uhid/credentialsd_uhid_hybrid.py b/uhid/credentialsd_uhid_hybrid.py
+new file mode 100644
+index 0000000..32cb120
+--- /dev/null
++++ b/uhid/credentialsd_uhid_hybrid.py
+@@ -0,0 +1,290 @@
++#!/usr/bin/python3 -I
++# SPDX-License-Identifier: LGPL-3.0-only
++"""Expose credentialsd's original phone/hybrid backend as a virtual FIDO2 key.
++
++Run in a terminal: sudo credentialsd-uhid-hybrid [--hint create] [--ble-local].
++Only opening /dev/uhid needs root. The QR/CTAP/Bluetooth code runs as SUDO_UID.
++"""
++from __future__ import annotations
++
++# Only standard-library modules may be imported before drop_privileges(). The
++# isolated shebang ignores PYTHONPATH, user site-packages and the working dir.
++import argparse
++import fcntl
++import logging
++import os
++import pwd
++import resource
++import select
++import signal
++import socket
++import stat
++import struct
++import subprocess
++import sys
++import threading
++import time
++
++MAX_MESSAGE = 7609
++
++
++def drop_privileges():
++    uid = os.getuid()
++    if os.geteuid() == 0:
++        uid = int(os.environ.get("SUDO_UID", "0"))
++        if uid <= 0:
++            raise RuntimeError("run with sudo from your desktop user, not a root shell")
++    account = pwd.getpwuid(uid)
++    if os.geteuid() == 0:
++        os.initgroups(account.pw_name, account.pw_gid)
++        os.setresgid(account.pw_gid, account.pw_gid, account.pw_gid)
++        os.setresuid(uid, uid, uid)
++    if os.geteuid() == 0 or os.getuid() != uid:
++        raise RuntimeError("could not drop root privileges")
++    os.environ.clear()
++    os.environ.update(HOME=account.pw_dir, USER=account.pw_name,
++                      LOGNAME=account.pw_name, PATH="/usr/bin:/bin", LANG="C.UTF-8")
++    runtime = f"/run/user/{uid}"
++    info = os.stat(runtime)
++    if info.st_uid != uid or not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
++        raise RuntimeError("a private desktop runtime directory is required")
++    os.environ.update(XDG_RUNTIME_DIR=runtime,
++                      DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/bus")
++    os.chdir(account.pw_dir)
++    return runtime
++
++
++class HybridBackend:
++    """Bounded private socket transport; testable without BLE or /dev/uhid."""
++    def __init__(self, sock, process=None):
++        self.sock = sock
++        sock.setblocking(False)
++        self.process = process
++        self.buffer = bytearray()
++        self.info = None
++        self.dead = False
++
++    def send(self, tag, data=b""):
++        if len(data) > MAX_MESSAGE:
++            raise ValueError("oversized bridge frame")
++        wire = memoryview(struct.pack(">I", len(data) + 1) + tag + data)
++        deadline = time.monotonic() + 2
++        while wire:
++            remaining = deadline - time.monotonic()
++            if remaining <= 0 or not select.select([], [self.sock], [], remaining)[1]:
++                raise TimeoutError("backend not reading")
++            try:
++                count = self.sock.send(wire)
++            except BlockingIOError:
++                continue
++            if not count:
++                raise EOFError("backend closed")
++            wire = wire[count:]
++
++    def receive(self, wait=0.05):
++        deadline = time.monotonic() + wait
++        while True:
++            if len(self.buffer) >= 4:
++                size = struct.unpack_from(">I", self.buffer)[0]
++                if not 1 <= size <= MAX_MESSAGE + 1:
++                    raise ValueError("invalid backend frame size")
++                if len(self.buffer) >= size + 4:
++                    data = bytes(self.buffer[4:4 + size])
++                    del self.buffer[:4 + size]
++                    return data[:1], data[1:]
++            remaining = max(0, deadline - time.monotonic())
++            if not select.select([self.sock], [], [], remaining)[0]:
++                return None
++            chunk = self.sock.recv(4096)
++            if not chunk:
++                self.dead = True
++                raise EOFError("phone/backend disconnected")
++            self.buffer.extend(chunk)
++
++    def connect(self, show_qr, stopped, budget=125):
++        from credentialsd_uhid import adapt_get_info
++        deadline = time.monotonic() + budget
++        saw_qr = False
++        while not stopped.is_set() and time.monotonic() < deadline:
++            event = self.receive()
++            if event is None:
++                continue
++            tag, data = event
++            if tag == b"Q" and not saw_qr:
++                qr = data.decode("ascii")
++                if not qr.startswith("FIDO:/"):
++                    raise ValueError("invalid QR response")
++                show_qr(qr)
++                saw_qr = True
++            elif tag == b"I" and saw_qr and data[:1] == b"\0":
++                # Validate and adapt ONLY the phone's real discovery metadata.
++                self.info = adapt_get_info(data)
++                return
++            else:
++                raise ValueError("unexpected handshake frame")
++        raise TimeoutError("phone connection cancelled or timed out")
++
++    def call(self, data, cancel, keepalive):
++        if self.dead:
++            raise EOFError("hybrid session ended")
++        if data == b"\x04":
++            return self.info
++        # Hybrid authenticators do not support silent USB preflight probes.
++        # Reject honestly rather than prompting or inventing credential absence.
++        if data[:1] == b"\x02":
++            from fido2 import cbor
++            try:
++                options = cbor.decode(data[1:]).get(5, {})
++            except (ValueError, TypeError, AttributeError, IndexError):
++                return b"\x12"  # CTAP2_ERR_INVALID_CBOR
++            if isinstance(options, dict) and options.get("up") is False:
++                return b"\x2c"  # CTAP2_ERR_INVALID_OPTION
++        if cancel.is_set():
++            # Closing the socket tears down the phone connection as well.
++            self.dead = True
++            self.sock.shutdown(socket.SHUT_RDWR)
++            return b"\x2d"
++        self.send(b"C", data)
++        deadline = time.monotonic() + 125
++        sent_cancel = False
++        keepalive(1)  # processing; do not invent a phone UP/UV status
++        while time.monotonic() < deadline:
++            if cancel.is_set() and not sent_cancel:
++                self.send(b"X")
++                sent_cancel = True
++                deadline = min(deadline, time.monotonic() + 3)
++            try:
++                event = self.receive()
++            except EOFError:
++                if sent_cancel:
++                    return b"\x2d"
++                raise
++            if event is None:
++                continue
++            tag, response = event
++            if tag != b"R" or not response:
++                raise ValueError("unexpected CTAP response")
++            if sent_cancel:
++                self.dead = True
++                # Even a response that raced CANCEL must not keep this session.
++                self.sock.shutdown(socket.SHUT_RDWR)
++                return b"\x2d"
++            return response
++        self.dead = True
++        self.sock.shutdown(socket.SHUT_RDWR)
++        raise TimeoutError("hybrid command timed out")
++
++    def present(self):
++        if self.dead or (self.process is not None and self.process.poll() is not None):
++            return False
++        if select.select([self.sock], [], [], 0)[0]:
++            # No unsolicited data is valid after the handshake while idle.
++            return False
++        return True
++
++    def close(self):
++        self.dead = True
++        try:
++            self.sock.shutdown(socket.SHUT_RDWR)
++        except OSError:
++            pass
++        self.sock.close()
++        if self.process is not None:
++            try:
++                self.process.wait(timeout=2)
++            except subprocess.TimeoutExpired:
++                self.process.terminate()
++                try:
++                    self.process.wait(timeout=2)
++                except subprocess.TimeoutExpired:
++                    self.process.kill()
++                    self.process.wait()
++
++
++def show_qr(value):
++    import qrcode
++    print("Scan this QR code with your phone. Bluetooth must be enabled.", file=sys.stderr)
++    qr = qrcode.QRCode(border=4)
++    qr.add_data(value)
++    qr.make(fit=True)
++    qr.print_ascii(out=sys.stderr, invert=True)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--hint", choices=("get", "create"), default="get")
++    parser.add_argument("--ble-local", action="store_true",
++                        help="enable original CTAP 2.3 BLE transport, with tunnel fallback")
++    args = parser.parse_args()
++    if not sys.stderr.isatty():
++        parser.error("run in a terminal so the pairing QR secret is not written to a log")
++    os.umask(0o077)
++    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
++    stopped = threading.Event()
++    for signum in (signal.SIGINT, signal.SIGTERM):
++        signal.signal(signum, lambda *_: stopped.set())
++    fd = os.open("/dev/uhid", os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
++    backend = device = None
++    lock_fd = None
++    try:
++        runtime = drop_privileges()
++        # Absolute package-owned module directory; never import from CWD as root.
++        sys.path.insert(0, "/usr/lib/credentialsd/uhid")
++        from credentialsd_uhid import HidEngine, Uhid
++        import qrcode  # noqa: F401; fail before starting a pairing session
++        from fido2 import cbor  # noqa: F401
++        logging.basicConfig(level=logging.WARNING, format="%(name)s: %(message)s")
++        logging.getLogger("fido2").setLevel(logging.WARNING)
++        lock_fd = os.open(runtime + "/credentialsd-uhid-hybrid.lock",
++                          os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
++        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        if args.ble_local:
++            os.environ["CREDSD_ENABLE_HYBRID_BLE_TRANSPORT"] = "true"
++        parent, child = socket.socketpair()
++        try:
++            process = subprocess.Popen(
++                ["/usr/bin/credentialsd", "--uhid-hybrid", str(child.fileno()), args.hint],
++                pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
++                stdout=subprocess.DEVNULL,
++            )
++        except BaseException:
++            parent.close()
++            raise
++        finally:
++            child.close()
++        backend = HybridBackend(parent, process)
++        backend.connect(show_qr, stopped)
++        device_fd, fd = fd, None  # Uhid takes ownership, including on failure.
++        device = Uhid(fd=device_fd, name="credentialsd Hybrid FIDO Bridge",
++                      serial="credentialsd-hybrid", product=0xC0D2)
++        engine = HidEngine(backend, device.send, pin_channel=True)
++        print("Phone connected. Select USB/security key in your browser. Ctrl+C to stop.",
++              file=sys.stderr)
++        while not stopped.is_set():
++            report = device.receive()
++            if report is not None:
++                engine.receive(report)
++            engine.poll()
++            if engine.failed or (engine.active is None and not backend.present()):
++                break
++        print("Hybrid session ended; run again to connect a phone.", file=sys.stderr)
++    finally:
++        if device is not None:
++            device.close()
++        if fd is not None:
++            os.close(fd)
++        if backend is not None:
++            backend.close()
++        if lock_fd is not None:
++            os.close(lock_fd)
++    return 0
++
++
++if __name__ == "__main__":
++    try:
++        raise SystemExit(main())
++    except (OSError, RuntimeError, ValueError, EOFError):
++        # Do not include exception repr: dependency errors could contain CTAP data.
++        print("Hybrid bridge failed. Check installation, Bluetooth, phone and desktop session.",
++              file=sys.stderr)
++        raise SystemExit(1)
+diff --git a/uhid/meson.build b/uhid/meson.build
+index 58f74a8..b3f7c2a 100644
+--- a/uhid/meson.build
++++ b/uhid/meson.build
+@@ -1,13 +1,21 @@
+-install_data(
+-  'credentialsd_uhid.py',
+-  rename: 'credentialsd-uhid',
+-  install_dir: bindir,
+-  install_mode: 'rwxr-xr-x',
+-)
+-install_data('credentialsd-uhid.service', install_dir: prefix / 'lib/systemd/system')
++if get_option('uhid_pcsc')
++  install_data(
++    'credentialsd_uhid.py',
++    rename: 'credentialsd-uhid',
++    install_dir: bindir,
++    install_mode: 'rwxr-xr-x',
++  )
++  install_data('credentialsd-uhid.service', install_dir: prefix / 'lib/systemd/system')
++endif
++if get_option('uhid_hybrid')
++  install_data('credentialsd_uhid_hybrid.py', rename: 'credentialsd-uhid-hybrid',
++    install_dir: bindir, install_mode: 'rwxr-xr-x')
++  install_data('credentialsd_uhid.py', install_dir: prefix / 'lib/credentialsd/uhid')
++endif
+ install_data('70-credentialsd-uhid.rules', install_dir: prefix / 'lib/udev/rules.d')
+ install_data('credentialsd-uhid.conf', install_dir: prefix / 'lib/modules-load.d')
+ install_data('README.md', install_dir: prefix / 'share/doc/credentialsd/uhid')
++install_data('HYBRID.md', install_dir: prefix / 'share/doc/credentialsd/uhid')
+ python_uhid = find_program('python3')
+ test('credentialsd-uhid protocol tests', python_uhid,
+   args: ['-m', 'unittest', 'discover', '-s', meson.current_source_dir() / 'tests', '-v'],
+diff --git a/uhid/tests/test_hybrid.py b/uhid/tests/test_hybrid.py
+new file mode 100644
+index 0000000..84c38f5
+--- /dev/null
++++ b/uhid/tests/test_hybrid.py
+@@ -0,0 +1,195 @@
++# SPDX-License-Identifier: LGPL-3.0-only
++"""Real socketpair tests for the hybrid frontend, without a physical phone."""
++import queue
++import socket
++import struct
++import threading
++import time
++import unittest
++
++from fido2 import cbor
++from fido2.ctap2 import Ctap2
++from fido2.hid import CtapHidDevice
++from fido2.hid.base import HidDescriptor
++
++import credentialsd_uhid as u
++from credentialsd_uhid_hybrid import HybridBackend
++from test_uhid import Backend, initial, unpack
++
++
++class HybridTest(unittest.TestCase):
++    def setUp(self):
++        left, right = socket.socketpair()
++        self.backend = HybridBackend(left)
++        self.peer = HybridBackend(right)
++        self.info = b"\0" + cbor.encode({
++            1: ["FIDO_2_1"], 3: b"a" * 16, 4: {"rk": True, "uv": True},
++            5: 16384, 9: ["hybrid"], 0x81: b"phone metadata",
++        })
++        self.backend.info = u.adapt_get_info(self.info)
++
++    def tearDown(self):
++        self.backend.close()
++        self.peer.close()
++
++    def test_handshake_uses_real_capabilities(self):
++        qr = "FIDO:/123456789"
++        self.peer.send(b"Q", qr.encode())
++        self.peer.send(b"I", self.info)
++        shown = []
++        self.backend.connect(shown.append, threading.Event(), budget=1)
++        self.assertEqual(shown, [qr])
++        info = cbor.decode(self.backend.info[1:])
++        self.assertEqual(info[9], ["usb"])
++        self.assertEqual(info[5], u.MAX_MESSAGE)
++        self.assertEqual(info[4], {"rk": True, "uv": True})
++        self.assertEqual(info[0x81], b"phone metadata")
++
++    def test_no_fake_key_before_successful_connection(self):
++        self.backend.info = None
++        self.peer.send(b"I", self.info)
++        with self.assertRaises(ValueError):
++            self.backend.connect(lambda _: None, threading.Event(), budget=1)
++        self.assertIsNone(self.backend.info)
++
++    def test_cached_getinfo_does_not_reset_assertion_state(self):
++        self.assertEqual(self.backend.call(b"\x04", threading.Event(), lambda _: None),
++                         self.backend.info)
++        self.assertIsNone(self.peer.receive(0))
++
++    def test_framing_handles_partial_and_concatenated_frames(self):
++        self.peer.sock.sendall(b"\0\0")
++        self.assertIsNone(self.backend.receive(0))
++        self.peer.sock.sendall(b"\0\x03R\0\xaa\0\0\0\x02R\x2e")
++        self.assertEqual(self.backend.receive(), (b"R", b"\0\xaa"))
++        self.assertEqual(self.backend.receive(), (b"R", b"\x2e"))
++
++    def test_oversized_untrusted_frames_fail_before_allocation(self):
++        self.peer.sock.sendall(struct.pack(">I", 0xffffffff))
++        with self.assertRaises(ValueError):
++            self.backend.receive()
++
++    def test_browser_hash_and_signed_bytes_cross_socket_unchanged(self):
++        # Exercise Yubico's HID and CTAP implementations through the real engine
++        # and private socket. The peer replaces ONLY the physical phone here.
++        digest = bytes(range(32))
++        auth = b"a" * 32 + b"\x01\0\0\0\x01"
++        signature = b"opaque-phone-signature"
++        response = b"\0" + cbor.encode({
++            1: {"id": b"credential", "type": "public-key"},
++            2: auth, 3: signature,
++        })
++        received = queue.Queue()
++
++        def phone():
++            received.put(self.peer.receive(2))
++            self.peer.send(b"R", response)
++
++        worker = threading.Thread(target=phone)
++        worker.start()
++        packets = queue.Queue()
++        engine = u.HidEngine(self.backend, packets.put, pin_channel=True)
++
++        class Connection:
++            def write_packet(self, report):
++                engine.receive(report)
++
++            def read_packet(self):
++                until = time.monotonic() + 3
++                while time.monotonic() < until:
++                    engine.poll()
++                    try:
++                        return packets.get(timeout=0.01)
++                    except queue.Empty:
++                        pass
++                raise TimeoutError("HID response missing")
++
++        descriptor = HidDescriptor("test", u.VID, 0xc0d2, 64, 64,
++                                   "Hybrid bridge", "credentialsd-hybrid")
++        client = Ctap2(CtapHidDevice(descriptor, Connection()))
++        assertion = client.get_assertion("example.com", digest,
++            [{"id": b"credential", "type": "public-key"}])
++        worker.join(2)
++        tag, request = received.get_nowait()
++        self.assertEqual(tag, b"C")
++        self.assertEqual(request[0], 2)
++        self.assertEqual(cbor.decode(request[1:])[2], digest)
++        self.assertEqual(bytes(assertion.auth_data), auth)
++        self.assertEqual(assertion.signature, signature)
++
++    def test_silent_preflight_is_rejected_without_prompting_phone(self):
++        data = b"\x02" + cbor.encode({1: "example.com", 2: b"h" * 32, 5: {"up": False}})
++        self.assertEqual(self.backend.call(data, threading.Event(), lambda _: None), b"\x2c")
++        self.assertIsNone(self.peer.receive(0))
++
++    def test_non_getinfo_status_and_payload_are_opaque(self):
++        payload = b"\xde\x01\x02\x03"
++        self.peer.send(b"R", payload)
++        self.assertEqual(self.backend.call(b"\x08", threading.Event(), lambda _: None), payload)
++        self.assertEqual(self.peer.receive(), (b"C", b"\x08"))
++
++    def test_cancel_closes_session_even_when_response_races(self):
++        cancel = threading.Event()
++        result = queue.Queue()
++        worker = threading.Thread(target=lambda: result.put(
++            self.backend.call(b"\x01\xa0", cancel, lambda _: None)))
++        worker.start()
++        self.assertEqual(self.peer.receive(2), (b"C", b"\x01\xa0"))
++        cancel.set()
++        self.assertEqual(self.peer.receive(2), (b"X", b""))
++        self.peer.send(b"R", b"\0\xa0")
++        worker.join(2)
++        self.assertEqual(result.get_nowait(), b"\x2d")
++        self.assertFalse(self.backend.present())
++        with self.assertRaises(EOFError):
++            self.backend.call(b"\x08", threading.Event(), lambda _: None)
++
++    def test_disconnect_removes_presence(self):
++        self.peer.close()
++        self.assertFalse(self.backend.present())
++        with self.assertRaises(EOFError):
++            self.backend.receive()
++
++    def test_session_cannot_be_taken_by_another_hid_channel(self):
++        backend, packets = Backend(), []
++        engine = u.HidEngine(backend, packets.append, pin_channel=True)
++        channels = []
++        for _ in range(2):
++            engine.receive(initial(u.BROADCAST, u.INIT, 8, b"nonce123"))
++            channels.append(struct.unpack_from(">I", unpack(packets)[2], 8)[0])
++            packets.clear()
++        for report in u.frame(channels[0], u.CBOR, b"\x06\xa0"):
++            engine.receive(report)
++        deadline = time.monotonic() + 2
++        while engine.active and time.monotonic() < deadline:
++            engine.poll()
++            time.sleep(0.001)
++        packets.clear()
++        for report in u.frame(channels[1], u.CBOR, b"\x08"):
++            engine.receive(report)
++        self.assertEqual(unpack(packets)[1:], (u.ERROR, bytes([u.CHANNEL_BUSY])))
++        self.assertEqual(backend.calls, [b"\x06\xa0"])
++
++    def test_hybrid_identity_has_distinct_product_and_serial(self):
++        event = u.create_event("Hybrid", "credentialsd-hybrid", 0xc0d2)
++        self.assertEqual(event[196:260].rstrip(b"\0"), b"credentialsd-hybrid")
++        self.assertEqual(struct.unpack_from("=I", event, 268)[0], 0xc0d2)
++
++    def test_cancel_after_worker_queued_reply_still_retires_session(self):
++        from unittest.mock import patch
++        backend, packets = Backend(), []
++        engine = u.HidEngine(backend, packets.append, pin_channel=True)
++        engine.receive(initial(u.BROADCAST, u.INIT, 8, b"nonce123"))
++        cid = struct.unpack_from(">I", unpack(packets)[2], 8)[0]
++        packets.clear()
++        # Run the worker synchronously, leaving its completed result queued.
++        with patch.object(threading.Thread, "start", lambda _: engine.run_operation(engine.active)):
++            engine.receive(u.frame(cid, u.CBOR, b"\x08")[0])
++        engine.receive(u.frame(cid, u.CANCEL, b"")[0])
++        engine.poll()
++        self.assertEqual(unpack(packets)[1:], (u.CBOR, b"\x2d"))
++        self.assertTrue(engine.failed)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.51.1
+

@@ -38,9 +38,15 @@ subdir('doc')
 subdir('dbus')
 subdir('portal')
 subdir('systemd')
-subdir('webext')
+if get_option('browser_extensions')
+  subdir('webext')
+endif
 
 subdir('demo_client')
+
+if get_option('uhid_pcsc') or get_option('uhid_hybrid')
+  subdir('uhid')
+endif
 
 # Don't run blueprint-compiler tests
 

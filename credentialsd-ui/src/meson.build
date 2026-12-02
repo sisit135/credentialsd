@@ -50,18 +50,15 @@ custom_target(
   install_dir: bindir,
   depends: resources,
   command: [
-    'rm',
-    '-f', '@OUTPUT@',
-    '&&',
     'env',
     cargo_env,
+    'sh',
+    meson.project_source_root() / 'build-aux/cargo-build.sh',
+    cargo_target_dir / rust_profile / gui_executable_name,
+    '@OUTPUT@',
     cargo,
     'build',
     cargo_options,
-    '&&',
-    'ln',
-    cargo_target_dir / rust_profile / gui_executable_name,
-    '@OUTPUT@',
   ],
 )
 

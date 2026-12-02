@@ -1,0 +1,343 @@
+diff --git a/uhid/HYBRID.md b/uhid/HYBRID.md
+--- a/uhid/HYBRID.md
++++ b/uhid/HYBRID.md
+@@ -42,6 +42,25 @@
+ ```sh
+ sudo credentialsd-uhid-hybrid --hint create
+ ```
++
++### Qt pairing dialog
++
++A Meson installation with `-Duhid_hybrid=true` includes the optional
++Qt module. Install system-wide PySide6 (Qt Widgets) and libqrencode
++(`libqrencode.so.4`). From your desktop session, run:
++
++```sh
++sudo --preserve-env=DISPLAY,WAYLAND_DISPLAY,XAUTHORITY credentialsd-uhid-hybrid --gui
++```
++
++Choose **Sign in** or **Create passkey**, select **Show QR code**, then scan it
++with your phone. Once the browser can see the virtual key, the dialog replaces
++the QR with instructions to select **USB security key**. **Cancel** ends the
++session and **Try again** generates a new QR. Pass `--ble-local` to allow direct
++BLE with WebSocket fallback. Sudo must allow preserving the display variables
++for this command if your session requires them.
++
++### Transport and session behavior
+ 
+ The QR hint is advisory in the upstream protocol. It does not restrict later
+ CTAP commands. Its effect on actual iOS/Android UX still needs hardware testing.
+diff --git a/uhid/credentialsd_uhid_hybrid.py b/uhid/credentialsd_uhid_hybrid.py
+--- a/uhid/credentialsd_uhid_hybrid.py
++++ b/uhid/credentialsd_uhid_hybrid.py
+@@ -210,40 +210,15 @@
+     qr.print_ascii(out=sys.stderr, invert=True)
+ 
+ 
+-def main():
+-    parser = argparse.ArgumentParser(description=__doc__)
+-    parser.add_argument("--hint", choices=("get", "create"), default="get")
+-    parser.add_argument("--ble-local", action="store_true",
+-                        help="enable original CTAP 2.3 BLE transport, with tunnel fallback")
+-    args = parser.parse_args()
+-    if not sys.stderr.isatty():
+-        parser.error("run in a terminal so the pairing QR secret is not written to a log")
+-    os.umask(0o077)
+-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+-    stopped = threading.Event()
+-    for signum in (signal.SIGINT, signal.SIGTERM):
+-        signal.signal(signum, lambda *_: stopped.set())
+-    fd = os.open("/dev/uhid", os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
++def run_session(fd, hint, display_qr, status, stopped):
++    from credentialsd_uhid import HidEngine, Uhid
++
+     backend = device = None
+-    lock_fd = None
+     try:
+-        runtime = drop_privileges()
+-        # Absolute package-owned module directory; never import from CWD as root.
+-        sys.path.insert(0, "/usr/lib/credentialsd/uhid")
+-        from credentialsd_uhid import HidEngine, Uhid
+-        import qrcode  # noqa: F401; fail before starting a pairing session
+-        from fido2 import cbor  # noqa: F401
+-        logging.basicConfig(level=logging.WARNING, format="%(name)s: %(message)s")
+-        logging.getLogger("fido2").setLevel(logging.WARNING)
+-        lock_fd = os.open(runtime + "/credentialsd-uhid-hybrid.lock",
+-                          os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+-        if args.ble_local:
+-            os.environ["CREDSD_ENABLE_HYBRID_BLE_TRANSPORT"] = "true"
+         parent, child = socket.socketpair()
+         try:
+             process = subprocess.Popen(
+-                ["/usr/bin/credentialsd", "--uhid-hybrid", str(child.fileno()), args.hint],
++                ["/usr/bin/credentialsd", "--uhid-hybrid", str(child.fileno()), hint],
+                 pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
+                 stdout=subprocess.DEVNULL,
+             )
+@@ -253,28 +228,80 @@
+         finally:
+             child.close()
+         backend = HybridBackend(parent, process)
+-        backend.connect(show_qr, stopped)
+-        device_fd, fd = fd, None  # Uhid takes ownership, including on failure.
+-        device = Uhid(fd=device_fd, name="credentialsd Hybrid FIDO Bridge",
++        backend.connect(display_qr, stopped)
++        if stopped.is_set():
++            return
++        device = Uhid(fd=os.dup(fd), name="credentialsd Hybrid FIDO Bridge",
+                       serial="credentialsd-hybrid", product=0xC0D2)
+         engine = HidEngine(backend, device.send, pin_channel=True)
+-        print("Phone connected. Select USB/security key in your browser. Ctrl+C to stop.",
+-              file=sys.stderr)
++        status("Phone connected. Choose USB security key in your browser.")
++        busy = False
+         while not stopped.is_set():
+             report = device.receive()
+             if report is not None:
+                 engine.receive(report)
+             engine.poll()
+-            if engine.failed or (engine.active is None and not backend.present()):
++            active = engine.active is not None
++            if engine.failed or (not active and not backend.present()):
+                 break
++            if busy != active:
++                busy = active
++                status("Follow the prompt on your phone." if busy else
++                       "Phone connected. Choose USB security key in your browser.")
++    finally:
++        try:
++            if device is not None:
++                device.close()
++        finally:
++            if backend is not None:
++                backend.close()
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--hint", choices=("get", "create"), default="get")
++    parser.add_argument("--gui", action="store_true", help="show a Qt pairing dialog")
++    parser.add_argument("--ble-local", action="store_true",
++                        help="enable original CTAP 2.3 BLE transport, with tunnel fallback")
++    args = parser.parse_args()
++    if not args.gui and not sys.stderr.isatty():
++        parser.error("run in a terminal or use --gui")
++    display = {name: os.environ[name] for name in
++               ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY") if name in os.environ}
++    os.umask(0o077)
++    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
++    stopped = threading.Event()
++    for signum in (signal.SIGINT, signal.SIGTERM):
++        signal.signal(signum, lambda *_: stopped.set())
++    fd = os.open("/dev/uhid", os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
++    lock_fd = None
++    try:
++        runtime = drop_privileges()
++        # Load installed modules only after dropping privileges.
++        sys.path.insert(0, "/usr/lib/credentialsd/uhid")
++        from fido2 import cbor  # noqa: F401
++        logging.basicConfig(level=logging.WARNING, format="%(name)s: %(message)s")
++        logging.getLogger("fido2").setLevel(logging.WARNING)
++        lock_fd = os.open(runtime + "/credentialsd-uhid-hybrid.lock",
++                          os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
++        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        if args.ble_local:
++            os.environ["CREDSD_ENABLE_HYBRID_BLE_TRANSPORT"] = "true"
++        if args.gui:
++            os.environ.update(display)
++            if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
++                raise SystemExit("The Qt dialog needs a desktop display. Preserve DISPLAY or WAYLAND_DISPLAY when using sudo.")
++            try:
++                from credentialsd_uhid_qt import run_dialog
++            except ImportError:
++                raise SystemExit("Install the Qt bridge module and PySide6 for --gui.") from None
++            return run_dialog(lambda *values: run_session(fd, *values), args.hint, stopped)
++        import qrcode  # noqa: F401
++        run_session(fd, args.hint, show_qr, lambda message: print(message, file=sys.stderr),
++                    stopped)
+         print("Hybrid session ended; run again to connect a phone.", file=sys.stderr)
+     finally:
+-        if device is not None:
+-            device.close()
+-        if fd is not None:
+-            os.close(fd)
+-        if backend is not None:
+-            backend.close()
++        os.close(fd)
+         if lock_fd is not None:
+             os.close(lock_fd)
+     return 0
+diff --git a/uhid/credentialsd_uhid_qt.py b/uhid/credentialsd_uhid_qt.py
+new file mode 100644
+--- /dev/null
++++ b/uhid/credentialsd_uhid_qt.py
+@@ -0,0 +1,157 @@
++# SPDX-License-Identifier: LGPL-3.0-only
++"""Optional Qt pairing window for the hybrid launcher."""
++
++import ctypes
++import queue
++import re
++import threading
++
++from PySide6.QtCore import Qt, QTimer
++from PySide6.QtGui import QImage, QPixmap
++from PySide6.QtWidgets import (
++    QApplication, QComboBox, QDialog, QLabel, QPushButton, QVBoxLayout,
++)
++
++
++class QRcode(ctypes.Structure):
++    _fields_ = [("version", ctypes.c_int), ("width", ctypes.c_int),
++                ("data", ctypes.POINTER(ctypes.c_ubyte))]
++
++
++def qr_image(uri, pixel_ratio=1.0):
++    if not re.fullmatch(r"FIDO:/[0-9]+", uri):
++        raise ValueError("invalid FIDO pairing URI")
++    lib = ctypes.CDLL("libqrencode.so.4")
++    lib.QRcode_encodeData.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
++                                      ctypes.c_int)
++    lib.QRcode_encodeData.restype = ctypes.POINTER(QRcode)
++    lib.QRcode_free.argtypes = (ctypes.POINTER(QRcode),)
++    lib.QRcode_free.restype = None
++    payload = uri.encode("ascii")
++    code = lib.QRcode_encodeData(len(payload), payload, 0, 1)  # automatic version, EC level M
++    if not code:
++        raise RuntimeError("QR encoding failed")
++    try:
++        width = code.contents.width
++        image = QImage(width + 8, width + 8, QImage.Format.Format_RGB32)
++        image.fill(Qt.GlobalColor.white)
++        for y in range(width):
++            for x in range(width):
++                if code.contents.data[y * width + x] & 1:
++                    image.setPixel(x + 4, y + 4, 0xff000000)
++    finally:
++        lib.QRcode_free(code)
++    scale = max(1, int(320 * pixel_ratio) // image.width())
++    size = image.width() * scale
++    image = image.scaled(size, size, mode=Qt.TransformationMode.FastTransformation)
++    image.setDevicePixelRatio(pixel_ratio)
++    return image
++
++
++def run_dialog(session, hint, shutdown):
++    app = QApplication([])
++    dialog = QDialog()
++    dialog.setWindowTitle("Pair your phone")
++    layout = QVBoxLayout(dialog)
++    status = QLabel("Choose what you want to do.")
++    status.setWordWrap(True)
++    layout.addWidget(status)
++    operation = QComboBox()
++    operation.addItem("Sign in", "get")
++    operation.addItem("Create passkey", "create")
++    operation.setCurrentIndex(operation.findData(hint))
++    layout.addWidget(operation)
++    image = QLabel()
++    image.setAlignment(Qt.AlignmentFlag.AlignCenter)
++    image.hide()
++    layout.addWidget(image)
++    start = QPushButton("Show QR code")
++    layout.addWidget(start)
++    close = QPushButton("Close")
++    layout.addWidget(close)
++
++    events = queue.SimpleQueue()
++    cancel = threading.Event()
++    worker = None
++    issue = None
++
++    def work(selected_hint):
++        try:
++            session(selected_hint, lambda uri: events.put(("qr", uri)),
++                    lambda message: events.put(("status", message)), cancel)
++        except (OSError, RuntimeError, ValueError, EOFError):
++            events.put(("error", "Pairing ended with an error. Check Bluetooth and try again."))
++        finally:
++            events.put(("done", None))
++
++    def begin():
++        nonlocal worker, issue
++        issue = None
++        cancel.clear()
++        operation.setEnabled(False)
++        start.setEnabled(False)
++        close.setText("Cancel")
++        status.setText("Starting pairing…")
++        worker = threading.Thread(target=work, args=(operation.currentData(),))
++        worker.start()
++
++    def stop_or_close():
++        nonlocal issue
++        if worker is None:
++            dialog.reject()
++            return
++        issue = "Pairing cancelled."
++        cancel.set()
++        image.clear()
++        image.hide()
++        status.setText("Ending session…")
++        close.setEnabled(False)
++
++    def poll():
++        nonlocal worker, issue
++        if shutdown.is_set():
++            dialog.reject()
++            return
++        while not events.empty():
++            kind, value = events.get_nowait()
++            if kind == "qr" and not cancel.is_set():
++                try:
++                    image.setPixmap(QPixmap.fromImage(qr_image(value, image.devicePixelRatioF())))
++                except (OSError, RuntimeError, ValueError):
++                    issue = "Could not render the QR code. Check that libqrencode is installed."
++                    cancel.set()
++                    status.setText(issue)
++                else:
++                    image.show()
++                    status.setText("Scan with your phone. Keep Bluetooth enabled.")
++            elif kind == "status" and issue is None:
++                image.clear()
++                image.hide()
++                status.setText(value)
++            elif kind == "error" and issue is None:
++                issue = value
++            elif kind == "done":
++                worker.join()
++                worker = None
++                image.clear()
++                image.hide()
++                status.setText(issue or "Phone session ended.")
++                operation.setEnabled(True)
++                start.setText("Try again")
++                start.setEnabled(True)
++                close.setText("Close")
++                close.setEnabled(True)
++
++    start.clicked.connect(begin)
++    close.clicked.connect(stop_or_close)
++    timer = QTimer(dialog)
++    timer.timeout.connect(poll)
++    timer.start(50)
++    try:
++        dialog.exec()
++    finally:
++        timer.stop()
++        cancel.set()
++        if worker is not None:
++            worker.join()
++    return 0
+diff --git a/uhid/meson.build b/uhid/meson.build
+--- a/uhid/meson.build
++++ b/uhid/meson.build
+@@ -11,6 +11,7 @@
+   install_data('credentialsd_uhid_hybrid.py', rename: 'credentialsd-uhid-hybrid',
+     install_dir: bindir, install_mode: 'rwxr-xr-x')
+   install_data('credentialsd_uhid.py', install_dir: prefix / 'lib/credentialsd/uhid')
++  install_data('credentialsd_uhid_qt.py', install_dir: prefix / 'lib/credentialsd/uhid')
+ endif
+ install_data('70-credentialsd-uhid.rules', install_dir: prefix / 'lib/udev/rules.d')
+ install_data('credentialsd-uhid.conf', install_dir: prefix / 'lib/modules-load.d')

@@ -10,7 +10,7 @@ use libwebauthn::{
     proto::CtapError,
     transport::{
         Channel, ChannelSettings, Device,
-        hid::{HidDevice, channel::HidChannelHandle},
+        hid::{HidDevice, channel::HidChannelHandle, device::HidBackendDevice},
     },
     webauthn::{WebAuthn, error::WebAuthnError},
 };
@@ -55,6 +55,21 @@ impl InProcessUsbHandler {
 
         match result {
             Ok(hid_devices) => {
+                // Do not rediscover our own PC/SC or hybrid frontend. Native
+                // providers could otherwise duplicate/race the same session.
+                let hid_devices: Vec<_> = hid_devices
+                    .into_iter()
+                    .filter(|device| match &device.backend {
+                        HidBackendDevice::HidApiDevice(info) => {
+                            !(info.vendor_id() == 0xffff
+                                && matches!(
+                                    (info.product_id(), info.serial_number()),
+                                    (0xc0d1, Some("credentialsd-pcsc"))
+                                        | (0xc0d2, Some("credentialsd-hybrid"))
+                                ))
+                        }
+                    })
+                    .collect();
                 if hid_devices.is_empty() {
                     super::cancellable_sleep(Duration::from_millis(50), cancellation).await?;
                     Ok(UsbStateInternal::Waiting)

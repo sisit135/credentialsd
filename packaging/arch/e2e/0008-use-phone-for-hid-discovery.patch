@@ -1,0 +1,344 @@
+--- a/uhid/credentialsd_uhid_browser.py
++++ b/uhid/credentialsd_uhid_browser.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: LGPL-3.0-only
+-"""Present a persistent FIDO HID device and pair on interactive requests."""
++"""Present a persistent FIDO HID device and pair for phone-backed discovery."""
+ import logging
+ import os
+ import queue
+@@ -9,17 +9,14 @@
+ from credentialsd_uhid import HidEngine, Uhid
+ 
+ LOG = logging.getLogger("credentialsd-hybrid")
+-# This profile accepts only phones with resident keys and configured built-in UV.
+-INFO = bytes([0]) + cbor.encode({
+-    1: ["FIDO_2_0"], 3: bytes(16), 4: {"rk": True, "up": True, "uv": True},
+-    5: 1024, 9: ["usb"],
+-})
+ 
+ 
+ class BrowserBackend:
+-    def __init__(self, open_phone, notify):
++    def __init__(self, open_phone, notify, choose_hint):
+         self.open_phone = open_phone
+         self.notify = notify
++        self.choose_hint = choose_hint
++        self.discovery_cid = None
+         self.phone = self.owner = None
+         self.remaining = 0
+         self.expires = 0
+@@ -27,21 +24,17 @@
+     def close(self):
+         if self.phone:
+             self.phone.close()
+-        self.phone = self.owner = None
++        self.phone = self.owner = self.discovery_cid = None
+         self.remaining = 0
+ 
+     def reset_channel(self, cid):
+-        if self.owner == cid:
++        if cid in (self.owner, self.discovery_cid):
+             self.close()
+ 
+     def call_channel(self, cid, data, cancel, keepalive):
+-        if data == b"\x04":
+-            return INFO
+         code = data[0]
+-        if code not in (1, 2, 8):
++        if code not in (1, 2, 4, 6, 8) or (code == 4 and data != b"\x04"):
+             return b"\x01"
+-        if len(data) > 1024:
+-            return b"\x39"
+         if code in (1, 2):
+             try:
+                 req = cbor.decode(data[1:])
+@@ -53,37 +46,48 @@
+             if code == 2 and options.get("up") is False:
+                 return b"\x2c"
+         try:
+-            if self.phone and time.monotonic() >= self.expires:
++            if self.phone and (time.monotonic() >= self.expires or not self.phone.present()):
+                 self.close()
+             if code == 8:
+                 if data != b"\x08" or self.owner != cid or not self.remaining:
+                     return b"\x30"
+-            else:
+-                if self.phone and self.owner != cid:
+-                    return b"\x06"
+-                self.close()
++            elif code != 4 and self.owner is not None and self.owner != cid:
++                return b"\x06"
++
++            if not self.phone:
++                if code not in (1, 2, 4):
++                    return b"\x01"
+                 if cancel.is_set():
+                     return b"\x2d"
+-                hint = "create" if code == 1 else "get"
+                 keepalive(1)
++                hint = self.choose_hint(cancel) if code == 4 else ("create" if code == 1 else "get")
++                if cancel.is_set():
++                    return b"\x2d"
+                 self.phone = self.open_phone(hint)
+                 self.phone.connect(lambda uri: self.notify("qr", (hint, uri), cancel), cancel)
+-                info = cbor.decode(self.phone.info[1:])
+-                if not all(info.get(4, {}).get(k) is True for k in ("rk", "uv")):
+-                    self.close()
+-                    return b"\x2b"
+-                if len(data) > info.get(5, 1024):
+-                    self.close()
+-                    return b"\x39"
++                self.expires = time.monotonic() + 30
+                 self.notify("connected", None, cancel)
++
++            if code == 4:
++                if self.owner is None:
++                    self.discovery_cid = cid
++                self.expires = time.monotonic() + 30
++                return self.phone.info
++
++            info = cbor.decode(self.phone.info[1:])
++            if len(data) > info.get(5, 1024):
++                return b"\x39"
++            self.owner = cid
++            self.discovery_cid = None
++            if code != 8:
++                self.remaining = 0
+             response = self.phone.call(data, cancel, keepalive)
+             LOG.info("Forwarded CTAP 0x%02x, returned status 0x%02x", code, response[0])
+             if code == 2 and response[0] == 0:
+                 self.remaining = cbor.decode(response[1:]).get(5, 1) - 1
+             elif code == 8:
+                 self.remaining -= 1
+-            if response[0] == 0 and self.remaining > 0 and not cancel.is_set():
+-                self.owner = cid
++            if response[0] == 0 and (self.remaining > 0 or code not in (1, 2, 8)) and not cancel.is_set():
+                 self.expires = time.monotonic() + 30
+             else:
+                 self.close()
+@@ -93,6 +97,8 @@
+             LOG.info("Phone transaction ended before completion")
+             return b"\x2d" if cancel.is_set() else b"\x7f"
+         finally:
++            if cancel.is_set():
++                self.close()
+             self.notify("done", None, cancel)
+ 
+ 
+@@ -109,17 +115,44 @@
+     layout = QVBoxLayout(dialog)
+     status, image = QLabel(), QLabel()
+     button = QPushButton("Cancel")
+-    for widget in (status, image, button):
++    create, sign_in = QPushButton("Create passkey"), QPushButton("Sign in")
++    for widget in (status, image, create, sign_in, button):
+         layout.addWidget(widget)
+     button.clicked.connect(dialog.reject)
+     events = queue.SimpleQueue()
+-    backend = BrowserBackend(open_phone, lambda *event: events.put(event))
++
++    def choose_hint(cancel):
++        choices = queue.SimpleQueue()
++        events.put(("choose", choices, cancel))
++        while not cancel.is_set():
++            try:
++                return choices.get(timeout=0.1)
++            except queue.Empty:
++                continue
++        return None
++
++    backend = BrowserBackend(open_phone, lambda *event: events.put(event), choose_hint)
+     device = Uhid(fd=os.dup(fd), name="credentialsd Hybrid FIDO Bridge",
+                   serial="credentialsd-hybrid", product=0xC0D2)
+     engine = HidEngine(backend, device.send)
+     current = None
++    choices = None
++
++    def select_hint(hint):
++        nonlocal choices
++        if choices is not None:
++            choices.put(hint)
++            choices = None
++            create.hide()
++            sign_in.hide()
++            status.setText("Preparing the pairing code…")
++
++    create.clicked.connect(lambda: select_hint("create"))
++    sign_in.clicked.connect(lambda: select_hint("get"))
+ 
+     def dismiss():
++        nonlocal choices
++        choices = None
+         if current is not None:
+             current.set()
+         image.clear()
+@@ -127,7 +160,7 @@
+     dialog.rejected.connect(dismiss)
+ 
+     def poll():
+-        nonlocal current
++        nonlocal current, choices
+         try:
+             if stopped.is_set():
+                 if engine.active:
+@@ -143,16 +176,26 @@
+             if engine.failed:
+                 app.exit(1)
+                 return
+-            if not engine.active and backend.phone and time.monotonic() >= backend.expires:
+-                backend.close()
++            if not engine.active and backend.phone:
++                if time.monotonic() >= backend.expires or not backend.phone.present():
++                    backend.close()
+             while not events.empty():
+                 kind, value, token = events.get_nowait()
+                 if kind == "done" and current is token:
+                     dialog.hide()
+                     image.clear()
+-                    current = None
++                    current = choices = None
++                elif kind == "choose" and not token.is_set():
++                    current, choices = token, value
++                    status.setText("What are you doing in the browser?")
++                    create.show()
++                    sign_in.show()
++                    dialog.show()
++                    dialog.raise_()
+                 elif kind == "qr" and not token.is_set():
+                     current = token
++                    create.hide()
++                    sign_in.hide()
+                     hint, uri = value
+                     status.setText("Scan to create a passkey" if hint == "create" else "Scan to sign in")
+                     image.setPixmap(QPixmap.fromImage(qr_image(uri, dialog.devicePixelRatioF())))
+--- a/uhid/tests/test_browser.py
++++ b/uhid/tests/test_browser.py
+@@ -3,16 +3,22 @@
+ from unittest.mock import Mock
+ 
+ from fido2 import cbor
+-from credentialsd_uhid_browser import BrowserBackend, INFO
++from credentialsd_uhid_browser import BrowserBackend
++
++
++PHONE_INFO = b"\0" + cbor.encode({
++    1: ["FIDO_2_1"], 3: bytes(range(16)), 4: {"rk": False}, 5: 2048, 9: ["usb"],
++})
+ 
+ 
+ class BrowserLifecycle(unittest.TestCase):
+     def setUp(self):
+         self.open = Mock()
+         self.notify = Mock()
+-        self.backend = BrowserBackend(self.open, self.notify)
++        self.choose = Mock(return_value="create")
++        self.backend = BrowserBackend(self.open, self.notify, self.choose)
+         self.phone = self.open.return_value
+-        self.phone.info = INFO
++        self.phone.info = PHONE_INFO
+         self.phone.call.return_value = b"\0" + cbor.encode({})
+         self.cancel = threading.Event()
+ 
+@@ -20,16 +26,33 @@
+         data = bytes([code]) + (cbor.encode(body) if body is not None else b"")
+         return self.backend.call_channel(cid, data, self.cancel, Mock())
+ 
+-    def test_discovery_then_two_ceremonies(self):
+-        self.assertEqual(self.call(4), INFO)
++    def test_discovery_uses_phone_info_and_reuses_session_for_create(self):
+         self.assertEqual(self.call(2, {5: {"up": False}}), b"\x2c")
+         self.open.assert_not_called()
+         self.notify.assert_not_called()
+-        for code, hint in ((1, "create"), (2, "get")):
+-            self.assertEqual(self.call(code, {}), self.phone.call.return_value)
+-            self.open.assert_called_with(hint)
+-            self.assertIsNone(self.backend.phone)
+-        self.assertEqual(self.phone.close.call_count, 2)
++        self.assertEqual(self.call(4), PHONE_INFO)
++        self.assertEqual(self.call(4), PHONE_INFO)
++        self.choose.assert_called_once_with(self.cancel)
++        self.open.assert_called_once_with("create")
++        self.phone.call.assert_not_called()
++        self.assertEqual(self.call(1, {}, cid=11), self.phone.call.return_value)
++        self.phone.call.assert_called_once()
++        self.phone.close.assert_called_once()
++
++    def test_discovery_after_disconnect_pairs_for_fresh_info(self):
++        self.assertEqual(self.call(4), PHONE_INFO)
++        next_phone = Mock(info=b"\0" + cbor.encode({1: ["FIDO_2_0"], 5: 1024, 9: ["usb"]}))
++        self.phone.present.return_value = False
++        self.open.return_value = next_phone
++        self.assertEqual(self.call(4), next_phone.info)
++        self.phone.close.assert_called_once()
++
++    def test_cancel_discovery_before_scanning(self):
++        def cancel_choice(cancel):
++            cancel.set()
++        self.choose.side_effect = cancel_choice
++        self.assertEqual(self.call(4), b"\x2d")
++        self.open.assert_not_called()
+ 
+     def test_cancel_during_pairing(self):
+         def cancel_pairing(show, stop):
+@@ -40,11 +63,11 @@
+         self.assertEqual(self.call(2, {}), b"\x2d")
+         self.phone.call.assert_not_called()
+         self.phone.close.assert_called_once()
+-        self.assertEqual(self.call(4), INFO)
++        self.assertIsNone(self.backend.phone)
+ 
+-    def test_incompatible_phone(self):
+-        self.phone.info = b"\0" + cbor.encode({4: {"uv": False}})
+-        self.assertEqual(self.call(1, {}), b"\x2b")
++    def test_discovery_propagates_handshake_failure(self):
++        self.phone.connect.side_effect = EOFError()
++        self.assertEqual(self.call(4), b"\x7f")
+         self.phone.call.assert_not_called()
+         self.phone.close.assert_called_once()
+ 
+--- a/uhid/HYBRID.md
++++ b/uhid/HYBRID.md
+@@ -122,6 +122,7 @@
+ | --- | --- | --- | --- | --- |
+ | iOS / native Firefox | Pending | Pending | Pending | Pending |
+ | iOS / native Chromium | Pending | Pending | Pending | Pending |
++| Android 17 / Brave 157.1.99.55 on Arch x86_64 / GMS FIDO with OPA Key | Persistent Android KeyStore enrollment passed (user-reported) | Pending | Pending | Pending |
+ | Android / native Firefox | Pending | Pending | Pending | Pending |
+ | Android / native Chromium | Pending | Pending | Pending | Pending |
+ | Direct BLE option on supported phone | Pending | Pending | Pending | Pending |
+@@ -136,21 +137,20 @@
+ 
+ ## Browser-initiated desktop service
+ 
+-The opt-in user service creates the virtual key at graphical login. Firefox can
+-send INIT and getInfo immediately. Select the external security key in Firefox
+-to start registration or authentication. The bridge derives the QR hint from
+-the CTAP request and opens Qt. Close the dialog to cancel. After completion or
+-phone loss the virtual key stays available for the next ceremony. A silent
+-assertion probe returns INVALID_OPTION. An interactive request gets a fresh
+-phone connection. Additional assertions from the same request stay on its CID
+-for up to 30 seconds.
++The opt-in user service creates the virtual HID device at graphical login.
++CTAPHID INIT assigns a channel immediately. The first authenticatorGetInfo
++request opens the Qt operation chooser. Choose **Create passkey** or **Sign
++in**, then scan the QR. The bridge returns the connected phone's actual
++capabilities, with the usual USB transport adaptation. No credential is created
++during discovery. Browsers and diagnostic HID clients can query capabilities
++before presenting a security-key choice.
+ 
+-The listener exposes a fixed CTAP 2.0 profile with resident keys, built-in UV,
+-1024-byte requests and USB transport. It checks the phone supports both RK and
+-configured UV before forwarding. PIN protocols and optional extensions are
+-outside this profile. The phone performs the operation and returns its signed
+-authenticator data. The explicit terminal and --gui modes still use the
+-connected phone's capabilities directly.
++The bridge reuses the discovered session for the ceremony and expires it after
++30 seconds of inactivity. If the browser sends a create or sign-in command
++directly using cached discovery, that command provides the QR hint. Close the
++dialog to cancel. The HID device stays available after the phone session ends.
++Silent assertion probes return INVALID_OPTION. PIN/UV setup and subsequent
++assertions remain bound to the channel that started the operation.
+ 
+ ### One-time setup on Arch
+ 

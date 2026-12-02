@@ -1,0 +1,88 @@
+# Local Arch Linux test package for Firefox and a physical hybrid authenticator.
+pkgname=credentialsd-hybrid-e2e
+pkgver=0.3.1
+pkgrel=8
+pkgdesc='Experimental Qt hybrid FIDO bridge and credentialsd for Firefox testing'
+arch=(x86_64)
+url='https://github.com/linux-credentials/credentialsd'
+license=(LGPL-3.0-only)
+depends=('gtk4>=4.14' dbus systemd-libs libnfc pcsclite openssl gcc-libs
+         python 'python-fido2>=2.2.1' python-cryptography python-qrcode pyside6 qrencode qt6-wayland
+         bluez firefox libfido2)
+makedepends=(rust meson ninja desktop-file-utils blueprint-compiler clang git pkgconf gettext libxml2)
+checkdepends=(python-pyscard zbar)
+conflicts=(credentialsd credentialsd-uhid)
+options=(!lto)
+
+_commit=861e04c504aa10debff7648a16ff5e3adc94bbf0
+_srcname=credentialsd-src
+_patches=(
+    0001-fix-meson-cargo-command.patch
+    0002-add-uhid-pcsc-frontend.patch
+    0003-add-original-hybrid-uhid-frontend.patch
+    0004-add-qt-qr-dialog.patch
+    0005-fix-hidraw-access-and-add-diagnostics.patch
+    0006-browser-initiated-hybrid.patch
+    0007-run-browser-bridge-as-desktop-user.patch
+    0008-use-phone-for-hid-discovery.patch
+)
+source=("$_srcname::git+$url.git#commit=$_commit" "${_patches[@]}")
+sha256sums=('SKIP'
+            '436e0794106be179f7a61a924af56b62be083c097c5653374cc0ee83998e8860'
+            'ef7ede43725af1eb33c9e0016a160eef000882eefcaf09b1bb59ceba50663cbc'
+            'f0079a4e0d9ab9bfb364a2ce7c991e4ae48a65daac62e85e781407715c4afa93'
+            'fa617613ee41ab5469df60fffbba678d4faaa72c3f1b17bd83fa496592a4ac7b'
+            'ba5e44a7c89638cbb18b30b724a0dc243f1180579606ee7a69c1a64988e97ea6'
+            '313fa05ccf9c8ed064cc6fa86f0fe079cb3d39318375a18ea9571ba944fc7894'
+            '7ec5ca85858400842547c5c1833d9d9014025dca7af95fca37e905483864ec95'
+            '4be710a1162fa6aef3306745e9280013b7ee66cc7ab9dff007073d5466072673')
+
+prepare() {
+    export RUSTUP_TOOLCHAIN=stable CARGO_HOME="$srcdir/cargo-home"
+    cd "$srcdir/$_srcname"
+    local patch host
+    for patch in "${_patches[@]}"; do
+        git apply --check "$srcdir/$patch"
+        git apply "$srcdir/$patch"
+    done
+    host="$(rustc -vV | sed -n 's/^host: //p')"
+    cargo fetch --locked --target "$host"
+}
+
+build() {
+    export RUSTUP_TOOLCHAIN=stable CARGO_HOME="$srcdir/cargo-home"
+    arch-meson "$srcdir/$_srcname" "$srcdir/build" \
+        -Dcargo_home="$CARGO_HOME" -Dcargo_locked=true -Dcargo_offline=true \
+        -Duhid_pcsc=false -Duhid_hybrid=true -Dbrowser_extensions=false
+    meson compile -C "$srcdir/build"
+}
+
+check() {
+    export RUSTUP_TOOLCHAIN=stable CARGO_HOME="$srcdir/cargo-home"
+    cc -std=c11 -Wall -Wextra -Werror "$srcdir/$_srcname/uhid/tests/check_uapi.c" \
+        -o "$srcdir/check-uhid-uapi"
+    "$srcdir/check-uhid-uapi"
+    meson test -C "$srcdir/build" --no-rebuild --num-processes 1 \
+        --timeout-multiplier 20 --print-errorlogs \
+        'credentialsd-uhid protocol tests' 'credentialsd cargo-unit-tests' \
+        'credentials-ui cargo-unit-tests'
+
+    local expected=FIDO:/0051372057594037927935 decoded
+    QT_QPA_PLATFORM=offscreen PYTHONPATH="$srcdir/$_srcname/uhid" \
+        python - "$expected" "$srcdir/test-qr.png" <<'PY'
+import sys
+from credentialsd_uhid_qt import qr_image
+
+if not qr_image(sys.argv[1], 1.5).save(sys.argv[2]):
+    raise SystemExit("Could not save QR test image")
+PY
+    decoded="$(zbarimg --quiet --raw "$srcdir/test-qr.png")"
+    if [[ $decoded != "$expected" ]]; then
+        echo "QR round trip did not preserve the expected FIDO URI" >&2
+        return 1
+    fi
+}
+
+package() {
+    meson install -C "$srcdir/build" --no-rebuild --destdir "$pkgdir"
+}

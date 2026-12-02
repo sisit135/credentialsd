@@ -19,18 +19,15 @@ custom_target(
   install: true,
   install_dir: bindir,
   command: [
-    'rm',
-    '-f', '@OUTPUT@',
-    '&&',
     'env',
     cargo_env,
+    'sh',
+    meson.project_source_root() / 'build-aux/cargo-build.sh',
+    cargo_target_dir / rust_profile / backend_executable_name,
+    '@OUTPUT@',
     cargo,
     'build',
     cargo_options,
-    '&&',
-    'ln',
-    cargo_target_dir / rust_profile / backend_executable_name,
-    '@OUTPUT@',
   ],
 )
 
